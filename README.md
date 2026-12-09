@@ -10,6 +10,7 @@ A simple HTTP/SOCKS proxy designed to run on Pythonista on iOS, letting you fake
 - Move the resulting `iOS-SOCKS-Server` folder to the Pythonista iCloud directory
 - Open Pythonista, navigate to iCloud, `iOS-SOCKS-Server` and open the `socks5.py` script.
 - Optionally, you can tap on the wrench and select `Shortcuts...` to add the script to your home screen. 
+- The script also runs in [a-Shell](https://apps.apple.com/app/a-shell/id1473805438): `cd` into the folder and run `python3 socks5.py`.
 
 # Configuration
 
@@ -22,6 +23,29 @@ For connectivity, you have a few options:
 - If you are able to enable tethering, this is the simplest option. Turn on tethering, connect all your devices to the hotspot, and configure them to use the proxy (see below for platform-specific instructions). Set `PROXY_HOST = "172.20.10.1"` (the default).
 - You can connect all devices (phone + clients) to the same WiFi network. Set `PROXY_HOST` to the phone's WiFi address and set `USE_SYSTEM_DNS = False`. This proxy will route outgoing proxied traffic to the cell network even though the WiFi network has priority.
     - You can also create an ad-hoc (computer-to-computer) network and connect all devices to that, if no ambient WiFi is available.
+
+`OUTGOING_ROUTING` decides how the proxy's own connections pick a network. The default, `"auto"`, picks `"pinned"` when clients reach the proxy over the phone's WiFi address (every connection is bound to the cellular address, or to a full-tunnel VPN with `USE_PHONE_VPN`), and `"system"` otherwise, for example over the hotspot (iOS routes each connection, exactly as it does for other apps).
+
+`LISTEN_HOST = "auto"` (the default) makes the proxy listen only on the hotspot or WiFi address shown at startup. Start the script after your devices have joined the hotspot, so that it can find that address: if it finds neither address, it falls back to listening on every interface and says so at startup. Set `LISTEN_HOST = "0.0.0.0"` to always listen on every interface.
+
+# Tailscale
+
+If the Tailscale app is on in the phone, tethered devices can reach your tailnet through the proxy: tailnet devices by address (`100.x.y.z`, `fd7a:115c:a1e0::…`) or MagicDNS name, subnet routes, and your exit node if you select one. The devices don't need Tailscale installed. (If a device can run Tailscale itself, installing it there gives it its own identity and full access, and is usually better.)
+
+- Use Personal Hotspot, and keep `OUTGOING_ROUTING` at `"auto"` or `"system"`. In `"pinned"` mode tailnet devices are not reachable. You can turn Tailscale on or off while the proxy runs.
+- Make the client send hostnames to the proxy, so that the phone resolves MagicDNS names:
+    - curl: `curl --socks5-hostname 172.20.10.1:9876 http://my-nas/` (or `-x socks5h://172.20.10.1:9876`)
+    - Firefox: tick "Proxy DNS when using SOCKS v5". Chrome does this by default, and the HTTP proxy always does.
+    - SSH: `ssh -o ProxyCommand='nc -X 5 -x 172.20.10.1:9876 %h %p' user@my-nas`
+- The PAC file sends tailnet names (`TAILNET_DNS_SUFFIXES`), bare names such as `my-nas` (`PLAIN_HOSTNAMES_VIA_PHONE`) and tailnet addresses to the proxy. It sends private addresses (`10.x`, `172.16–31.x`, `192.168.x`) `DIRECT`, so add any subnet routes you use to `TAILNET_ROUTES`, for example `TAILNET_ROUTES = ["192.168.1.0/24"]`.
+- Names under `TAILNET_DNS_SUFFIXES`, and bare names, are always resolved by the phone's own resolver, where MagicDNS answers, even with `USE_SYSTEM_DNS = False`. Add any split-DNS domains you use in Tailscale to that list.
+
+Things to know:
+
+- On the tailnet, tethered devices act as your phone: your phone's access rules apply, and tailnet devices cannot connect to them.
+- The proxy has no password: anyone on your hotspot can reach your tailnet through it. Keep `LISTEN_HOST = "auto"` and check that the startup message doesn't say "Listening on all interfaces": listening on every interface also offers the proxy to other tailnet devices.
+- Only TCP (and SOCKS UDP, for the few clients that support it) goes through the proxy, so `ping` to tailnet devices won't work.
+- With an exit node selected, proxied traffic goes through the exit node. A Tailscale bug ([tailscale/tailscale#15352](https://github.com/tailscale/tailscale/issues/15352)) can stop tethered devices' *direct* (non-proxied) traffic while an exit node is selected.
 
 # Running
 

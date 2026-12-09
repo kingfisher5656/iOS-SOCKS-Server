@@ -51,6 +51,18 @@ def encode_address(sockaddr: SocketAddress | None = None) -> bytes:
         return struct.pack("!B16sH", Socks5AddressType.IPV6, addrbytes, port)
 
 
+def has_route(address: SocketAddress) -> bool:
+    """Whether the phone has a route to `address`. Connecting a UDP socket only does
+    the route lookup; no packet is sent."""
+    family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(address)
+            return True
+        except OSError:
+            return False
+
+
 class UdpForwarderProtocol(asyncio.DatagramProtocol):
     def __init__(
         self,
@@ -123,6 +135,14 @@ class UdpForwarder:
             self.server.traffic_stats.add_outbound(len(payload))
 
             resolved = await self.server.resolve_address(address_type, address)
+            if (
+                resolved.ipv6
+                and resolved.ipv4
+                and self.server_conn_ipv4
+                and not has_route(resolved.ipv6)
+            ):
+                # No IPv6 route (e.g. an IPv4-only cellular network): use IPv4
+                resolved.ipv6 = None
             if resolved.ipv6 and self.server_conn_ipv6:
                 self.connections[self.server_conn_ipv6, resolved.ipv6] = client_addr
                 self.server_conn_ipv6.sendto(payload, resolved.ipv6)

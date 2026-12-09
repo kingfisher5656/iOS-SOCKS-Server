@@ -17,6 +17,16 @@ from .proxy_server import (
 logger = logging.getLogger("http")
 
 
+def split_host_port(authority: str, default_port: int) -> SocketAddress:
+    """Split "host", "host:port", "[IPv6]" or "[IPv6]:port"; ValueError if invalid."""
+    parts = parse.urlsplit("//" + authority)
+    host = parts.hostname
+    if not host or parts.path or parts.query or parts.fragment:
+        raise ValueError("bad address %r" % authority)
+    port = parts.port
+    return host, default_port if port is None else port
+
+
 class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
     def __init__(
         self,
@@ -69,12 +79,11 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
         logger.info("%s: " + format, self.log_tag, *args)
 
     async def do_CONNECT(self):
-        address: SocketAddress
-        bits = self.path.split(":", 1)
-        if len(bits) == 1:
-            address = bits[0], 80
-        else:
-            address = bits[0], int(bits[1])
+        try:
+            address = split_host_port(self.path, 80)
+        except ValueError:
+            self.send_error(HTTPStatus.BAD_REQUEST, "bad address %s" % self.path)
+            return
 
         try:
             connection = await self.server.tcp_connect(
@@ -92,7 +101,11 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
         await self.tcp_forward(connection)
 
     async def do_verb(self):
-        (scm, netloc, path, params, query, fragment) = parse.urlparse(self.path, "http")
+        try:
+            (scm, netloc, path, params, query, fragment) = parse.urlparse(self.path, "http")
+        except ValueError:
+            self.send_error(HTTPStatus.BAD_REQUEST, "bad url %s" % self.path)
+            return
         if scm == "http":
             default_port = 80
         elif scm == "https":
@@ -105,12 +118,11 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.BAD_REQUEST, "bad url %s" % self.path)
             return
 
-        address: SocketAddress
-        bits = netloc.split(":", 1)
-        if len(bits) == 1:
-            address = bits[0], default_port
-        else:
-            address = bits[0], int(bits[1])
+        try:
+            address = split_host_port(netloc, default_port)
+        except ValueError:
+            self.send_error(HTTPStatus.BAD_REQUEST, "bad url %s" % self.path)
+            return
 
         try:
             connection = await self.server.tcp_connect(

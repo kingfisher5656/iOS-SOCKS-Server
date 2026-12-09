@@ -104,6 +104,41 @@ class DefaultAddressResolver:
         return list({item[4][0] for item in info})
 
 
+class SplitAddressResolver:
+    """Resolves names under `system_suffixes` (and, if `plain_hostnames`, bare names
+    such as "nas") with the system resolver and everything else with `default`.
+
+    On iOS the system resolver is where Tailscale's MagicDNS answers, so tailnet
+    names keep working when the proxy otherwise uses its own DNS servers.
+    """
+
+    def __init__(
+        self,
+        default: "CustomSourceAddressResolver | DefaultAddressResolver",
+        system_suffixes: Sequence[str],
+        plain_hostnames: bool,
+    ):
+        self.default = default
+        self.system = DefaultAddressResolver()
+        self.system_suffixes = [s.strip(".").lower() for s in system_suffixes if s.strip(".")]
+        self.plain_hostnames = plain_hostnames
+
+    def _pick(self, domain: str) -> "CustomSourceAddressResolver | DefaultAddressResolver":
+        name = domain.rstrip(".").lower()
+        if self.plain_hostnames and "." not in name:
+            return self.system
+        for suffix in self.system_suffixes:
+            if name == suffix or name.endswith("." + suffix):
+                return self.system
+        return self.default
+
+    async def resolve_ipv4(self, domain):
+        return await self._pick(domain).resolve_ipv4(domain)
+
+    async def resolve_ipv6(self, domain):
+        return await self._pick(domain).resolve_ipv6(domain)
+
+
 class AsyncProxyHandler:
     def __init__(
         self,
@@ -153,14 +188,20 @@ class AsyncProxyServer:
         resolver: Optional["dns.asyncresolver.Resolver"] = None,
         connect_host_ipv4: str | None = None,
         connect_host_ipv6: str | None = None,
+        system_dns_suffixes: Sequence[str] = (),
+        plain_hostnames_via_system_dns: bool = False,
     ):
         self.handler_class = handler_class
         self.listen_hosts = listen_hosts
         self.listen_port = listen_port
         self.traffic_stats = traffic_stats or status.SimpleTrafficStats()
-        self.resolver: DefaultAddressResolver | CustomSourceAddressResolver
+        self.resolver: DefaultAddressResolver | CustomSourceAddressResolver | SplitAddressResolver
         if resolver:
             self.resolver = CustomSourceAddressResolver(resolver, connect_host_ipv4, connect_host_ipv6)
+            if system_dns_suffixes or plain_hostnames_via_system_dns:
+                self.resolver = SplitAddressResolver(
+                    self.resolver, system_dns_suffixes, plain_hostnames_via_system_dns
+                )
         else:
             self.resolver = DefaultAddressResolver()
         self.connect_host_ipv4 = connect_host_ipv4
