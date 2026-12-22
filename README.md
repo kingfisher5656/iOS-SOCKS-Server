@@ -23,6 +23,7 @@ That's it! The built-in dashboard opens inside a-Shell with:
 - **Start in any order**: start `socks5` *before* or *after* devices join Personal Hotspot, and disconnect/reconnect without restarting
 - **Live settings** saved to `~/Documents/.ios-socks/settings.json` — no editing Python files
 - **Automatic socket recovery** if iOS ever suspends a-Shell during a phone call or interruption
+- **1-click Clash Mi client setup** across **iOS, Android, macOS, Windows, and Linux**: built-in dashboard QR codes and a 1-click `Add to Clash Mi` page served directly from your iPhone at `http://172.20.10.1:8088/clash` (plus live YAML profile at `/clash.yaml`)
 - **1-tap Home Screen icon** (via `.mobileconfig` Web Clip in Tools › Add to Home Screen, or a Shortcut)
 
 ### Commands
@@ -81,7 +82,20 @@ If the Tailscale app is on in your phone, tethered devices can reach your tailne
 
 ## Client Setup
 
-Point your tethered devices at the **PAC URL** (recommended), **SOCKS5 Address**, or **HTTP Proxy Address** shown in the dashboard:
+### Clash Mi — 1-Click Full-Device Setup (iOS, Android, macOS, Windows, Linux)
+
+[Clash Mi](https://github.com/KaringX/clashmi) routes all TCP + UDP/QUIC traffic (including Tailscale MagicDNS & subnet routes) through your iPhone across every OS using one profile:
+
+1. Connect your client device to your iPhone's Personal Hotspot (or shared Wi-Fi) with `socks5` running.
+2. Either:
+   - **1-Click Setup Page (any OS):** Open `http://172.20.10.1:8088/clash` (or scan the **1-Click Page (Camera)** QR in the iPhone dashboard) and click **Add to Clash Mi (1-Click)**, **or**
+   - **Scan inside Clash Mi:** Switch the dashboard QR to **Scan in Clash Mi**, then in Clash Mi tap **`+`** › **Scan QR Code** (imports `http://172.20.10.1:8088/clash.yaml` directly).
+3. Tap the save checkmark (**✓**), select **iPhone-SOCKS5**, and press **Connect**.
+   - On Windows, run Clash Mi as Administrator for full-device TUN mode (System Proxy mode works without elevation).
+
+### Native System Proxy / PAC (No Client App Needed)
+
+Point your tethered devices at the **PAC URL**, **SOCKS5 Address**, or **HTTP Proxy Address** shown in the dashboard:
 
 - **iOS / iPadOS:** Settings › Wi-Fi › **(i)** next to your hotspot/network › **Configure Proxy › Automatic** › paste the PAC URL (`http://172.20.10.1:8088/wpad.dat`).
 - **macOS:** System Settings › Network › Wi-Fi › **Details… › Proxies** › enable **Automatic Proxy Configuration** (PAC URL) or **SOCKS Proxy** (`172.20.10.1:9876`).

@@ -18,11 +18,12 @@ import socket
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import VERSION, ashell, home
+from . import VERSION, ashell, home, qr
 
 logger = logging.getLogger("webui")
 
@@ -167,6 +168,13 @@ button.danger { background: var(--bad-bg); color: var(--bad); width: 100%; paddi
   display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
   background: var(--chip); padding: 3px; border-radius: 10px; width: 100%;
 }
+.seg.two { grid-template-columns: repeat(2, 1fr); }
+.qr-wrap { display: flex; flex-direction: column; align-items: center; padding: 14px; gap: 10px; }
+.qr-box {
+  width: 196px; height: 196px; padding: 8px; border-radius: 14px; background: #FFFFFF;
+  border: 1px solid var(--line); display: flex; align-items: center; justify-content: center;
+}
+.qr-box img { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
 .seg button {
   background: transparent; color: var(--muted); padding: 7px 6px;
   border-radius: 8px; font-size: 13.5px; font-weight: 600;
@@ -252,6 +260,32 @@ main.hidden { display: none; }
     </div>
   </section>
   <p class="hint" id="net-hint">Start anytime—before or after connecting devices to Personal Hotspot.</p>
+
+  <div class="sec">Clash Mi (1-Click Setup)</div>
+  <section class="card">
+    <div class="qr-wrap">
+      <div class="seg two" role="group" aria-label="Clash Mi QR Mode">
+        <button type="button" id="qr-page" class="on" onclick="setQrMode('page')">1-Click Page (Camera)</button>
+        <button type="button" id="qr-clash" onclick="setQrMode('clash')">Scan in Clash Mi</button>
+      </div>
+      <div class="qr-box"><img id="qr-img" alt="Clash Mi QR Code" src="api/qr?kind=page"></div>
+      <div class="sub" id="qr-hint" style="text-align:center">Scan with any camera (or open the URL on desktop) for 1-click Clash Mi install.</div>
+    </div>
+    <div class="row">
+      <div class="row-col">
+        <div class="label">1-Click Setup Page (All OS)</div>
+        <code class="addr" id="clash-page">--</code>
+      </div>
+      <button type="button" onclick="copyText('clash-page')">Copy</button>
+    </div>
+    <div class="row">
+      <div class="row-col">
+        <div class="label">Clash Mi Profile URL</div>
+        <code class="addr" id="clash-yaml">--</code>
+      </div>
+      <button type="button" onclick="copyText('clash-yaml')">Copy</button>
+    </div>
+  </section>
 
   <div class="sec">Live Traffic</div>
   <section class="card">
@@ -342,6 +376,19 @@ let failCount = 0;
 let stopped = false;
 let routesDirty = false;
 let pendingUpdate = false;
+let qrMode = 'page';
+let lastQrPayload = '';
+
+function setQrMode(mode) {
+  qrMode = mode === 'clash' ? 'clash' : 'page';
+  document.getElementById('qr-page').classList.toggle('on', qrMode === 'page');
+  document.getElementById('qr-clash').classList.toggle('on', qrMode === 'clash');
+  document.getElementById('qr-hint').textContent = qrMode === 'page'
+    ? 'Scan with any camera (or open the URL on desktop) for 1-click Clash Mi install.'
+    : 'In Clash Mi tap + › Scan QR Code to import the YAML profile directly.';
+  lastQrPayload = '';
+  poll();
+}
 
 const routesInput = document.getElementById('opt-routes');
 routesInput.addEventListener('input', () => { routesDirty = true; });
@@ -536,6 +583,13 @@ function render(s) {
   document.getElementById('pac-url').textContent = s.urls.pac;
   document.getElementById('socks-addr').textContent = s.urls.socks;
   document.getElementById('http-addr').textContent = s.urls.http;
+  if (s.urls.clash_page) document.getElementById('clash-page').textContent = s.urls.clash_page;
+  if (s.urls.clash_yaml) document.getElementById('clash-yaml').textContent = s.urls.clash_yaml;
+  const qrPayload = qrMode === 'clash' ? (s.urls.clash_yaml || '') : (s.urls.clash_page || '');
+  if (qrPayload && qrPayload !== lastQrPayload) {
+    lastQrPayload = qrPayload;
+    document.getElementById('qr-img').src = 'api/qr?kind=' + qrMode + '&v=' + encodeURIComponent(qrPayload);
+  }
 
   let hint = s.network.routing_label + ' · DNS: ' + (s.network.use_system_dns ? 'iOS system' : 'cellular custom');
   if (s.network.recoveries > 0) hint += ' · ' + s.network.recoveries + ' socket recoveries';
@@ -685,7 +739,7 @@ class WebUI:
                 host = self.headers.get("Host") or ""
                 return host in ("127.0.0.1:%d" % ui.port, "localhost:%d" % ui.port)
 
-            def _route(self) -> str | None:
+            def _route(self) -> tuple[str, str] | None:
                 if not self._check_host():
                     self._send(403)
                     return None
@@ -697,8 +751,8 @@ class WebUI:
                 if not slash:
                     self._send(301, extra=[("Location", "/%s/" % ui.key)])
                     return None
-                route, _, _ = ("/" + route).partition("?")
-                return route
+                route, _, query = ("/" + route).partition("?")
+                return route, query
 
             def do_GET(self):
                 if self.path.startswith("/profile/") and self._check_host():
@@ -716,9 +770,10 @@ class WebUI:
                     )
                     return
 
-                route = self._route()
-                if route is None:
+                routed = self._route()
+                if routed is None:
                     return
+                route, query = routed
                 if route == "/":
                     self._send(200, DASHBOARD_HTML, "text/html; charset=utf-8")
                 elif route == "/api/ping":
@@ -729,13 +784,28 @@ class WebUI:
                     )
                 elif route == "/api/state":
                     self._send(200, json.dumps(ui.get_state()), "application/json")
+                elif route == "/api/qr":
+                    qs = urllib.parse.parse_qs(query)
+                    kind = (qs.get("kind") or ["page"])[0]
+                    urls = ui.get_state().get("urls") or {}
+                    target = urls.get("clash_yaml") if kind == "clash" else urls.get("clash_page")
+                    if not target:
+                        self._send(404)
+                        return
+                    try:
+                        svg = qr.to_svg(str(target))
+                    except ValueError as e:
+                        self._send(400, str(e))
+                        return
+                    self._send(200, svg, "image/svg+xml; charset=utf-8")
                 else:
                     self._send(404)
 
             def do_POST(self):
-                route = self._route()
-                if route is None:
+                routed = self._route()
+                if routed is None:
                     return
+                route, _ = routed
                 if route != "/api/action":
                     self._send(404)
                     return

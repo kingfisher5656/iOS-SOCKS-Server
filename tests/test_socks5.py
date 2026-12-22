@@ -22,7 +22,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import socks5
-from lib import VERSION, ashell, awake, home, ifaddrs, netinfo, state, status, updater, validate, webui
+from lib import VERSION, ashell, awake, clashmi, home, ifaddrs, netinfo, qr, state, status, updater, validate, webui
 from lib.http_proxy_server import AsyncHTTPProxyHandler
 from lib.proxy_server import AsyncProxyServer, CustomSourceAddressResolver, SplitAddressResolver
 from lib.socks5_server import AsyncSocks5Handler, SOCKS_VERSION, Socks5AddressType, UdpForwarder
@@ -566,8 +566,96 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
             with self._opener.open(req2, timeout=2) as resp2:
                 body2 = resp2.read().decode()
             self.assertIn("PROXY 192.168.1.9:9877", body2)
+
+            # Clash Mi YAML profile & headers
+            req3 = urllib.request.Request(
+                "http://127.0.0.1:%d/clash.yaml" % port,
+                headers={"Host": "172.20.10.1:%d" % port},
+            )
+            with self._opener.open(req3, timeout=2) as resp3:
+                self.assertIn("text/yaml", resp3.headers.get("Content-Type", ""))
+                self.assertEqual(resp3.headers.get("profile-title"), "iPhone-SOCKS5")
+                self.assertIn('filename="iPhone-SOCKS5.yaml"', resp3.headers.get("Content-Disposition", ""))
+                yaml_body = resp3.read().decode()
+            self.assertIn('server: "172.20.10.1"', yaml_body)
+            self.assertIn("port: 9876", yaml_body)
+            self.assertIn("udp: true", yaml_body)
+            self.assertIn("IP-CIDR,172.20.10.1/32,DIRECT,no-resolve", yaml_body)
+            self.assertIn("IP-CIDR,192.168.50.0/24,Proxy,no-resolve", yaml_body)
+            # Tailscale subnet route must precede private LAN DIRECT rule
+            self.assertLess(
+                yaml_body.index("IP-CIDR,192.168.50.0/24,Proxy,no-resolve"),
+                yaml_body.index("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"),
+            )
+
+            # Clash Mi 1-click setup page
+            req4 = urllib.request.Request(
+                "http://127.0.0.1:%d/clash" % port,
+                headers={"Host": "172.20.10.1:%d" % port},
+            )
+            with self._opener.open(req4, timeout=2) as resp4:
+                self.assertIn("text/html", resp4.headers.get("Content-Type", ""))
+                page_body = resp4.read().decode()
+            expected_link = clashmi.install_uri("172.20.10.1", port)
+            self.assertIn('href="%s"' % expected_link.replace("&", "&amp;"), page_body)
+            self.assertIn("Add to Clash Mi (1-Click)", page_body)
+
+            # Root "/" serves HTML to browsers and PAC to non-HTML clients
+            req5 = urllib.request.Request(
+                "http://127.0.0.1:%d/" % port,
+                headers={"Host": "172.20.10.1:%d" % port, "Accept": "text/html,application/xhtml+xml"},
+            )
+            with self._opener.open(req5, timeout=2) as resp5:
+                self.assertIn("text/html", resp5.headers.get("Content-Type", ""))
+                self.assertIn("Add to Clash Mi", resp5.read().decode())
+
+            req6 = urllib.request.Request(
+                "http://127.0.0.1:%d/" % port,
+                headers={"Host": "172.20.10.1:%d" % port, "Accept": "*/*"},
+            )
+            with self._opener.open(req6, timeout=2) as resp6:
+                self.assertIn("proxy-autoconfig", resp6.headers.get("Content-Type", ""))
         finally:
             wpad.stop()
+
+    def test_clashmi_uris_yaml_and_qr(self):
+        self.assertEqual(clashmi.profile_url("172.20.10.1", 8088), "http://172.20.10.1:8088/clash.yaml")
+        self.assertEqual(clashmi.setup_url("fd7a:115c:a1e0::1", 8088), "http://[fd7a:115c:a1e0::1]:8088/clash")
+        deep = clashmi.install_uri("172.20.10.1", 8088)
+        self.assertEqual(
+            deep,
+            "clashmi://install-config?url=http%3A%2F%2F172.20.10.1%3A8088%2Fclash.yaml"
+            "&name=iPhone-SOCKS5&overwrite=false",
+        )
+        # IPv6 YAML rendering & sanitization
+        y6 = clashmi.render_yaml(
+            "[fd7a:115c:a1e0::1]",
+            9876,
+            tailnet_dns_suffixes=["ts.net", "bad,suffix\ninjected"],
+            tailnet_routes=["10.20.0.0/16"],
+        )
+        self.assertIn('server: "fd7a:115c:a1e0::1"', y6)
+        self.assertIn("IP-CIDR6,fd7a:115c:a1e0::1/128,DIRECT,no-resolve", y6)
+        self.assertIn("DOMAIN-SUFFIX,ts.net,Proxy", y6)
+        self.assertNotIn("injected", y6)
+        self.assertIn('tcp://1.1.1.1#iPhone-SOCKS5', y6)
+        self.assertIn("enhanced-mode: fake-ip", y6)
+        self.assertIn("MATCH,Proxy", y6)
+
+        # QR format bits & SVG output for Clash Mi URLs
+        for text in (
+            clashmi.setup_url("172.20.10.1", 8088),
+            clashmi.profile_url("172.20.10.1", 8088),
+        ):
+            g = qr.make_matrix(text)
+            n = len(g)
+            first = g[8][:6] + g[8][7:9] + [g[r][8] for r in (7, 5, 4, 3, 2, 1, 0)]
+            second = [g[n - 1 - i][8] for i in range(7)] + g[8][-8:]
+            self.assertEqual(first, second)
+        svg = qr.to_svg(clashmi.setup_url("172.20.10.1", 8088))
+        self.assertTrue(svg.startswith("<svg "))
+        self.assertIn("</svg>", svg)
+        self.assertIn("<path ", svg)
 
     def test_webui_security_and_actions(self):
         port = webui.pick_port()
@@ -580,7 +668,19 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
                 return {"ok": True, "url": ui.create_profile_url(), "opened": False}
             return {"ok": True}
 
-        ui = webui.WebUI(port, key, lambda: {"version": VERSION, "ok": True}, on_action)
+        ui = webui.WebUI(
+            port,
+            key,
+            lambda: {
+                "version": VERSION,
+                "ok": True,
+                "urls": {
+                    "clash_page": "http://172.20.10.1:8088/clash",
+                    "clash_yaml": "http://172.20.10.1:8088/clash.yaml",
+                },
+            },
+            on_action,
+        )
         ui.start()
         try:
             self.assertTrue(ui.answers())
@@ -610,6 +710,12 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
                 self.assertEqual(resp.headers.get("Content-Type"), home.PROFILE_MIME)
                 prof = plistlib.loads(resp.read())
                 self.assertEqual(prof["PayloadType"], "Configuration")
+
+            # Clash Mi SVG QR endpoints
+            for kind in ("page", "clash"):
+                with self._opener.open("http://127.0.0.1:%d/%s/api/qr?kind=%s" % (port, key, kind), timeout=2) as qr_resp:
+                    self.assertIn("image/svg+xml", qr_resp.headers.get("Content-Type", ""))
+                    self.assertIn("<svg ", qr_resp.read().decode())
         finally:
             ui.stop()
 

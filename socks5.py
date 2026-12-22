@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Sequence
 
-from lib import VERSION, ashell, awake, netinfo, state, updater, webui
+from lib import VERSION, ashell, awake, clashmi, netinfo, state, updater, webui
 from lib.http_proxy_server import AsyncHTTPProxyHandler
 from lib.proxy_server import AsyncProxyServer
 from lib.socks5_server import AsyncSocks5Handler
@@ -256,11 +256,37 @@ class WpadServer:
                     return False
                 return True
 
-            def _build_pac(self) -> bytes:
+            def _render_response(self) -> tuple[bytes, str, list[tuple[str, str]]]:
                 params = wpad.get_pac_params()
                 req_ip = _host_header_ip(self.headers.get("Host") or "")
                 phost = req_ip or params["proxy_host"]
                 path_only = self.path.split("?", 1)[0].lower()
+                accept = (self.headers.get("Accept") or "").lower()
+
+                if path_only in ("/clash.yaml", "/clash.yml", "/clashmi.yaml"):
+                    text = clashmi.render_yaml(
+                        phost,
+                        params["socks_port"],
+                        tailnet_dns_suffixes=params["tailnet_dns_suffixes"],
+                        tailnet_routes=params["tailnet_routes"],
+                    )
+                    return (
+                        text.encode("utf-8"),
+                        "text/yaml; charset=utf-8",
+                        clashmi.response_headers(),
+                    )
+
+                if path_only in ("/clash", "/clashmi", "/setup") or (
+                    path_only == "/" and "text/html" in accept
+                ):
+                    page = clashmi.render_setup_page(
+                        phost,
+                        params["socks_port"],
+                        params["http_port"],
+                        wpad.port,
+                    )
+                    return page.encode("utf-8"), "text/html; charset=utf-8", []
+
                 if path_only in ("/http.pac", "/proxy.pac"):
                     text = make_pac(
                         phost,
@@ -279,17 +305,19 @@ class WpadServer:
                         plain_hostnames_via_phone=params["plain_hostnames_via_phone"],
                         mode="socks",
                     )
-                return text.encode("utf-8")
+                return text.encode("utf-8"), "application/x-ns-proxy-autoconfig", []
 
             def do_HEAD(self):
                 if not self._check_peer():
                     return
-                pac = self._build_pac()
+                body, ctype, extra = self._render_response()
                 try:
                     self.send_response(200)
-                    self.send_header("Content-Type", "application/x-ns-proxy-autoconfig")
-                    self.send_header("Content-Length", str(len(pac)))
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(body)))
                     self.send_header("Cache-Control", "no-store")
+                    for k, v in extra:
+                        self.send_header(k, v)
                     self.end_headers()
                 except OSError:
                     pass
@@ -297,14 +325,16 @@ class WpadServer:
             def do_GET(self):
                 if not self._check_peer():
                     return
-                pac = self._build_pac()
+                body, ctype, extra = self._render_response()
                 try:
                     self.send_response(200)
-                    self.send_header("Content-Type", "application/x-ns-proxy-autoconfig")
-                    self.send_header("Content-Length", str(len(pac)))
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(body)))
                     self.send_header("Cache-Control", "no-store")
+                    for k, v in extra:
+                        self.send_header(k, v)
                     self.end_headers()
-                    self.wfile.write(pac)
+                    self.wfile.write(body)
                 except OSError:
                     pass
 
@@ -558,6 +588,9 @@ class ProxyApp:
             "http_pac": "http://%s:%d/http.pac" % (host, wp),
             "socks": "%s:%d" % (host, sp),
             "http": "%s:%d" % (host, hp),
+            "clash_page": clashmi.setup_url(host, wp),
+            "clash_yaml": clashmi.profile_url(host, wp),
+            "clash_install": clashmi.install_uri(host, wp),
             "dashboard": self.webui.url(),
         }
 
@@ -587,6 +620,7 @@ class ProxyApp:
         lines.append("PAC URL:            %s" % u["pac"])
         lines.append("SOCKS Address:      %s" % u["socks"])
         lines.append("HTTP Proxy Address: %s" % u["http"])
+        lines.append("Clash Mi Setup:     %s" % u["clash_page"])
         return "\n".join(lines) + "\n"
 
     def api_state(self) -> dict[str, Any]:
@@ -992,6 +1026,8 @@ def _cmd_status() -> int:
     print("PAC URL:    %s" % st["urls"]["pac"])
     print("SOCKS5:     %s" % st["urls"]["socks"])
     print("HTTP Proxy: %s" % st["urls"]["http"])
+    if st["urls"].get("clash_page"):
+        print("Clash Mi:   %s" % st["urls"]["clash_page"])
     print("Traffic:    In %.2f Mbps | Out %.2f Mbps | Conns %d" % (
         st["stats"]["in_mbps"], st["stats"]["out_mbps"], st["stats"]["connections"]
     ))
