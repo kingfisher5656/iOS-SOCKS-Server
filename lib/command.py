@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The `socks5-gui` command launcher installed into ~/Documents/bin/socks5-gui (a-Shell)
-or ~/.local/bin/socks5-gui (macOS/Linux)."""
+"""The `socks5` command launcher installed into ~/Documents/bin/socks5 (a-Shell)
+or ~/.local/bin/socks5 (macOS/Linux)."""
 
 import os
 import sys
@@ -12,7 +12,7 @@ def _resolve_app_dir() -> str:
         return os.path.join(override, "app")
     here = os.path.dirname(os.path.abspath(__file__))
     parent = os.path.dirname(here)
-    # In a-Shell: ~/Documents/bin/socks5-gui -> ~/Documents/.ios-socks/app
+    # In a-Shell: ~/Documents/bin/socks5 -> ~/Documents/.ios-socks/app
     candidate = os.path.join(parent, ".ios-socks", "app")
     if os.path.isdir(candidate):
         return candidate

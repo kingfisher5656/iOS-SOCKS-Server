@@ -2,8 +2,8 @@
 # One-line installer for iOS-SOCKS-Server in a-Shell and a-Shell mini:
 #   curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/socks5-gui/install.sh | sh
 #
-# Installs the app into ~/Documents/.ios-socks/app and the `socks5-gui` command into
-# ~/Documents/bin/socks5-gui (a-Shell searches ~/Documents/bin on PATH).
+# Installs the app into ~/Documents/.ios-socks/app and the `socks5` command into
+# ~/Documents/bin/socks5 (a-Shell searches ~/Documents/bin on PATH).
 # Run the same line again anytime to reinstall or update.
 #
 # a-Shell compatibility notes (proven by BariStore):
@@ -29,7 +29,7 @@ fi
 
 APP="$BASE/app"
 WORK="$BASE/install"
-CMD="$BINDIR/socks5-gui"
+CMD="$BINDIR/socks5"
 
 ok=1
 rm -rf "$WORK"
@@ -105,7 +105,7 @@ rm -rf "$WORK"
 
 if [ "$ok" = 1 ]; then
   printf '\n\033[1;32m✓ iOS-SOCKS-Server installed.\033[0m\n\n'
-  printf '\033[1mType \033[7m socks5-gui \033[27m and press Return\033[0m\n'
+  printf '\033[1mType \033[7m socks5 \033[27m and press Return\033[0m\n'
   printf '\033[1mto start the proxy.\033[0m\n\n'
   if [ "$TERM_PROGRAM" != "a-Shell" ]; then
     printf 'Installed command: %s\n\n' "$CMD"

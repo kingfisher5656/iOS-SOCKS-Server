@@ -1,8 +1,8 @@
 """Generate a 1-tap iOS Home Screen Web Clip (.mobileconfig) for a-Shell.
 
 Follows BariStore's `home.py`: builds an `application/x-apple-aspen-config`
-profile with `com.apple.webClip.managed` whose URL is `ashellplus://socks5-gui`
-(or `ashellmini://socks5-gui` in a-Shell mini), FullScreen=True so tapping the
+profile with `com.apple.webClip.managed` whose URL is `ashellplus://socks5`
+(or `ashellmini://socks5` in a-Shell mini), FullScreen=True so tapping the
 Home Screen icon opens a-Shell directly without a Safari confirmation prompt.
 """
 
@@ -20,7 +20,7 @@ PROFILE_ID = "io.github.kingfisher5656.iossocks.home"
 ICON_SIZE = 180
 
 
-def launch_url(command: str = "socks5-gui") -> str:
+def launch_url(command: str = "socks5") -> str:
     scheme = ashell.url_scheme()
     encoded = "%20".join(urllib.parse.quote(part, safe="") for part in command.split())
     return "%s://%s" % (scheme, encoded)
@@ -84,7 +84,7 @@ def _in_bolt(x: float, y: float) -> bool:
     return inside
 
 
-def build_profile(label: str = "SOCKS5 Proxy", command: str = "socks5-gui") -> bytes:
+def build_profile(label: str = "SOCKS5 Proxy", command: str = "socks5") -> bytes:
     """Return Apple Configuration Profile (.mobileconfig) bytes."""
     ident = PROFILE_ID
     clip = {

@@ -57,12 +57,12 @@ def app_dir() -> str:
 
 
 def bin_path() -> str:
-    """Installed `socks5-gui` command path."""
+    """Installed `socks5` command path."""
     h = home()
     parent = os.path.dirname(h)
     if os.path.basename(parent) == "Documents":
-        return os.path.join(parent, "bin", "socks5-gui")
-    return os.path.join(os.path.expanduser("~"), ".local", "bin", "socks5-gui")
+        return os.path.join(parent, "bin", "socks5")
+    return os.path.join(os.path.expanduser("~"), ".local", "bin", "socks5")
 
 
 def remove_tree(target: str) -> None:

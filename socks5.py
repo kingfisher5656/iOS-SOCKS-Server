@@ -28,7 +28,7 @@ from lib.status import StatusMonitor
 """
 Typical modes of operation:
 - Personal Hotspot (simplest, Tailscale works):
-  Just run `socks5-gui` anytime — before OR after connecting your devices to Personal Hotspot.
+  Just run `socks5` anytime — before OR after connecting your devices to Personal Hotspot.
   OUTGOING_ROUTING = "auto" uses iOS system routing on Hotspot so Tailscale works too.
 - Shared Wi-Fi / ad-hoc Wi-Fi fake-tethering:
   Connect phone and devices to the same Wi-Fi network. OUTGOING_ROUTING = "auto"
@@ -715,7 +715,7 @@ class ProxyApp:
                 ver = updater.download_and_replace()
                 if ver is None:
                     return {"ok": True, "message": "Already up to date (v%s)" % VERSION}
-                return {"ok": True, "message": "Updated to v%s — restart socks5-gui to apply." % ver}
+                return {"ok": True, "message": "Updated to v%s — restart socks5 to apply." % ver}
             except Exception as e:
                 return {"ok": False, "message": str(e)}
         if act == "quit":
@@ -888,7 +888,7 @@ class ProxyApp:
         except OSError as e:
             print(
                 "Error: could not bind SOCKS5 port %d on %s: %s\n"
-                "Tip: another proxy may be running (try `socks5-gui stop` or `--socks-port`)."
+                "Tip: another proxy may be running (try `socks5 stop` or `--socks-port`)."
                 % (self.settings["socks_port"], self.listen_bind, e),
                 file=sys.stderr,
             )
@@ -1023,13 +1023,13 @@ def _cmd_update(force: bool = False) -> int:
     if ver is None:
         print("iOS-SOCKS-Server v%s is already up to date." % VERSION)
     else:
-        print("Updated to v%s. Run `socks5-gui` to start the new version." % ver)
+        print("Updated to v%s. Run `socks5` to start the new version." % ver)
     return 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="socks5-gui",
+        prog="socks5",
         description="iOS-SOCKS-Server: SOCKS5/HTTP/WPAD tethering proxy for a-Shell & Pythonista.",
     )
     p.add_argument(

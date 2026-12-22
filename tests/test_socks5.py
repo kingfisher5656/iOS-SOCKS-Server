@@ -98,13 +98,13 @@ class TestHomeProfile(unittest.TestCase):
             parsed = plistlib.loads(raw)
             clip = parsed["PayloadContent"][0]
             self.assertEqual(clip["PayloadType"], "com.apple.webClip.managed")
-            self.assertEqual(clip["URL"], "ashellmini://socks5-gui")
+            self.assertEqual(clip["URL"], "ashellmini://socks5")
             self.assertTrue(clip["FullScreen"])
             self.assertTrue(clip["Icon"].startswith(b"\x89PNG\r\n\x1a\n"))
 
             os.environ["APPNAME"] = "a-Shell"
             parsed2 = plistlib.loads(home.build_profile())
-            self.assertEqual(parsed2["PayloadContent"][0]["URL"], "ashellplus://socks5-gui")
+            self.assertEqual(parsed2["PayloadContent"][0]["URL"], "ashellplus://socks5")
         finally:
             if old is None:
                 os.environ.pop("APPNAME", None)
@@ -670,7 +670,7 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr.decode() + proc.stdout.decode())
-            cmd = os.path.join(inst_bin, "socks5-gui")
+            cmd = os.path.join(inst_bin, "socks5")
             self.assertTrue(os.path.isfile(cmd))
             out = subprocess.run([cmd, "--version"], capture_output=True, text=True, env=env, timeout=10)
             self.assertEqual(out.returncode, 0)
