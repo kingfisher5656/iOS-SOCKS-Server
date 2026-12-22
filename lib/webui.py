@@ -227,6 +227,7 @@ main.hidden { display: none; }
   </header>
 
   <div class="banner" id="reconn" role="status">Reconnecting to proxy…</div>
+  <div class="banner" id="pause-banner" role="status"></div>
 
   <div class="pills">
     <span class="pill good" id="pill-status"><span class="dot"></span><span id="status-txt">Running</span></span>
@@ -307,6 +308,16 @@ main.hidden { display: none; }
       </div>
       <label class="switch" aria-label="Background Keepalive">
         <input type="checkbox" id="opt-ka" onchange="saveSetting({keepalive: this.checked})">
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="row">
+      <div class="row-col">
+        <div class="label">Auto-Stop Without Hotspot</div>
+        <div class="sub" id="hs-auto-sub">Stop proxy &amp; keepalive when Personal Hotspot turns off; resume automatically when Hotspot is on in foreground</div>
+      </div>
+      <label class="switch" aria-label="Auto-Stop Without Hotspot">
+        <input type="checkbox" id="opt-hs-auto" onchange="saveSetting({auto_stop_without_hotspot: this.checked})">
         <span class="slider"></span>
       </label>
     </div>
@@ -533,7 +544,30 @@ async function stopProxy() {
 
 function render(s) {
   document.getElementById('ver').textContent = 'v' + s.version + ' · ' + s.app_name;
-  document.getElementById('status-txt').textContent = 'Running · ' + fmtUptime(s.stats.uptime_seconds);
+
+  const proxy = s.proxy || {};
+  const paused = !!proxy.paused;
+  const statusPill = document.getElementById('pill-status');
+  const statusTxt = document.getElementById('status-txt');
+  const pauseBanner = document.getElementById('pause-banner');
+  if (paused) {
+    statusPill.className = 'pill warn';
+    statusTxt.textContent = proxy.waiting_for_foreground
+      ? 'Paused · Open ' + s.app_name + ' to Resume'
+      : 'Paused · Waiting for Hotspot';
+    let bmsg = proxy.waiting_for_foreground
+      ? 'Personal Hotspot is active. Keep ' + s.app_name + ' in the foreground to resume proxy and keepalive.'
+      : 'Proxy and keepalive are paused because Personal Hotspot is off. Turn Hotspot on and open ' + s.app_name + ' to resume.';
+    if (proxy.last_error) {
+      bmsg += ' (Resume error: ' + proxy.last_error + ')';
+    }
+    pauseBanner.textContent = bmsg;
+    pauseBanner.classList.add('show');
+  } else {
+    statusPill.className = 'pill good';
+    statusTxt.textContent = 'Running · ' + fmtUptime(s.stats.uptime_seconds);
+    pauseBanner.classList.remove('show');
+  }
 
   const kaPill = document.getElementById('pill-keepalive');
   const kaTxt = document.getElementById('ka-txt');
@@ -542,6 +576,10 @@ function render(s) {
     kaPill.className = 'pill good';
     kaTxt.textContent = 'Keepalive: Active';
     kaSub.textContent = 'Silent mixed audio running' + (s.keepalive.restarts ? ' (' + s.keepalive.restarts + ' recoveries)' : '');
+  } else if (paused && s.settings.keepalive) {
+    kaPill.className = 'pill warn';
+    kaTxt.textContent = 'Keepalive: Paused';
+    kaSub.textContent = 'Paused while Personal Hotspot is off — resumes automatically in foreground';
   } else if (s.keepalive.enabled) {
     kaPill.className = 'pill warn';
     kaTxt.textContent = 'Keepalive: Unavailable';
@@ -609,6 +647,7 @@ function render(s) {
   }
 
   document.getElementById('opt-ka').checked = !!s.settings.keepalive;
+  document.getElementById('opt-hs-auto').checked = !!s.settings.auto_stop_without_hotspot;
   document.getElementById('opt-vpn').checked = !!s.settings.use_phone_vpn;
   for (const m of ['auto', 'system', 'pinned']) {
     document.getElementById('rt-' + m).classList.toggle('on', s.settings.outgoing_routing === m);

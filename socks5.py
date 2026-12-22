@@ -63,6 +63,11 @@ CUSTOM_RESOLVERS: list[str] = []
 
 # Background silent audio keepalive (keeps a-Shell / a-Shell mini alive behind other apps & lock screen)
 ENABLE_KEEPALIVE = True
+# Automatically stop proxy listeners & background keepalive when Personal Hotspot turns off,
+# and resume them automatically once Personal Hotspot is back on while a-Shell is in foreground.
+AUTO_STOP_WITHOUT_HOTSPOT = True
+# Seconds Personal Hotspot must stay absent before auto-stopping an active session (avoids brief blips)
+HOTSPOT_LOSS_GRACE_SECONDS = 6.0
 
 ## Tailscale
 # Names under these DNS suffixes are always resolved by the phone's own resolver (MagicDNS)
@@ -389,6 +394,7 @@ def _module_default_settings() -> dict[str, Any]:
             "use_phone_vpn": USE_PHONE_VPN,
             "use_system_dns": USE_SYSTEM_DNS,
             "keepalive": ENABLE_KEEPALIVE,
+            "auto_stop_without_hotspot": AUTO_STOP_WITHOUT_HOTSPOT,
             "keep_screen_on": False,
             "listen_host": LISTEN_HOST,
             "socks_port": SOCKS_PORT,
@@ -423,6 +429,8 @@ def _load_effective_settings(args: argparse.Namespace) -> dict[str, Any]:
         cfg["wpad_port"] = args.wpad_port
     if args.no_keepalive:
         cfg["keepalive"] = False
+    if args.auto_stop_without_hotspot is not None:
+        cfg["auto_stop_without_hotspot"] = args.auto_stop_without_hotspot
     if args.keep_screen_on:
         cfg["keep_screen_on"] = True
     return state.normalize_settings(cfg)
@@ -431,7 +439,15 @@ def _load_effective_settings(args: argparse.Namespace) -> dict[str, Any]:
 class ProxyApp:
     """Coordinates SOCKS5, HTTP, WPAD, KeepAlive, Web UI, and auto-recovery."""
 
-    def __init__(self, settings: dict[str, Any], *, use_ui: bool = True) -> None:
+    def __init__(
+        self,
+        settings: dict[str, Any],
+        *,
+        use_ui: bool = True,
+        foreground_probe: Callable[[], bool | None] | None = None,
+        hotspot_loss_grace: float = HOTSPOT_LOSS_GRACE_SECONDS,
+        watchdog_interval: float = 2.0,
+    ) -> None:
         self.settings = dict(settings)
         self.use_ui = use_ui
         self.keepalive = awake.KeepAlive()
@@ -443,6 +459,14 @@ class ProxyApp:
         self._lock = threading.Lock()
         self._recoveries = 0
         self._dns_warned = False
+        self._foreground_probe = foreground_probe or awake.is_foreground
+        self.hotspot_loss_grace = max(0.0, float(hotspot_loss_grace))
+        self.watchdog_interval = max(0.05, float(watchdog_interval))
+        self._paused_for_hotspot = False
+        self._waiting_for_foreground = False
+        self._hotspot_lost_at: float | None = None
+        self._last_resume_error: str | None = None
+        self._pause_lock: asyncio.Lock | None = None
 
         self.listen_bind = "0.0.0.0" if self.settings["listen_host"] == "auto" else self.settings["listen_host"]
         self._peer_filter = self._check_peer if self.settings["listen_host"] == "auto" else None
@@ -598,17 +622,30 @@ class ProxyApp:
         with self._lock:
             ns = self.net_state
             rec = self._recoveries
+            paused = self._paused_for_hotspot
+            waiting_fg = self._waiting_for_foreground
+            want_ka = self.settings["keepalive"]
+            auto_stop = self.settings["auto_stop_without_hotspot"]
         ka = self.keepalive.status()
         u = self.urls()
         lines = [
             "iOS-SOCKS-Server v%s (%s)" % (VERSION, ashell.app_name()),
         ]
-        if ka["active"]:
+        if paused:
+            if waiting_fg:
+                lines.append("Proxy status: PAUSED (Hotspot on — open %s in foreground to resume)" % ashell.app_name())
+            else:
+                lines.append("Proxy status: PAUSED (waiting for Personal Hotspot)")
+        if paused and want_ka:
+            lines.append("Background keepalive: PAUSED (hotspot off)")
+        elif ka["active"]:
             lines.append("Background keepalive: ACTIVE (silent audio)")
         elif ka["enabled"]:
             lines.append("Background keepalive: unavailable (%s)" % (ka["error"] or "non-iOS"))
         else:
             lines.append("Background keepalive: OFF")
+        if auto_stop:
+            lines.append("Hotspot auto-stop: ON (pauses when Hotspot turns off; resumes in foreground)")
         lines.extend(ns.summary_lines())
         if self.settings["listen_host"] == "auto":
             lines.append("Access control: local hotspot / LAN clients only (Tailscale blocked)")
@@ -628,9 +665,18 @@ class ProxyApp:
             ns = self.net_state
             cfg = dict(self.settings)
             rec = self._recoveries
+            paused = self._paused_for_hotspot
+            waiting_fg = self._waiting_for_foreground
+            last_err = self._last_resume_error
         return {
             "version": VERSION,
             "app_name": ashell.app_name(),
+            "proxy": {
+                "paused": paused,
+                "pause_reason": "hotspot_off" if paused else None,
+                "waiting_for_foreground": waiting_fg,
+                "last_error": last_err,
+            },
             "keepalive": self.keepalive.status(),
             "network": {
                 "proxy_host": ns.proxy_host,
@@ -662,6 +708,7 @@ class ProxyApp:
     # Keys that can be mutated live from the dashboard without clobbering active CLI/bind overrides.
     _LIVE_MUTABLE_KEYS = {
         "keepalive",
+        "auto_stop_without_hotspot",
         "outgoing_routing",
         "use_phone_vpn",
         "use_system_dns",
@@ -670,6 +717,149 @@ class ProxyApp:
         "tailnet_dns_suffixes",
         "custom_resolvers",
     }
+
+    def _check_foreground(self) -> bool:
+        """Return True if app is foreground-active (or platform cannot detect foreground)."""
+        try:
+            fg = self._foreground_probe()
+        except Exception:
+            return False
+        return True if fg is None else bool(fg)
+
+    async def _start_proxy_servers(self) -> None:
+        """Start SOCKS5, HTTP, and WPAD servers atomically; roll back on bind failure."""
+        started_socks = False
+        started_http = False
+        try:
+            await self.socks_server.start()
+            started_socks = True
+            await self.http_server.start()
+            started_http = True
+            await asyncio.to_thread(self.wpad_server.start)
+        except BaseException:
+            if started_http:
+                await self.http_server.stop()
+            if started_socks:
+                await self.socks_server.stop()
+            raise
+
+    async def _stop_proxy_servers(self) -> None:
+        await self.socks_server.stop()
+        await self.http_server.stop()
+        await asyncio.to_thread(self.wpad_server.stop)
+
+    async def _pause_for_hotspot(self) -> None:
+        """Stop proxy listeners and background keepalive while Personal Hotspot is off."""
+        lock = self._pause_lock
+        assert lock is not None
+        async with lock:
+            with self._lock:
+                if self._paused_for_hotspot:
+                    return
+            await self._stop_proxy_servers()
+            await asyncio.to_thread(self.keepalive.stop)
+            awake.set_screen_idle_disabled(False)
+            with self._lock:
+                self._paused_for_hotspot = True
+                self._waiting_for_foreground = False
+                self._hotspot_lost_at = None
+                self._last_resume_error = None
+            logging.getLogger("socks5").info(
+                "Personal Hotspot turned off; paused proxy and background keepalive"
+            )
+
+    async def _resume_from_hotspot(
+        self, *, reason: str = "Personal Hotspot active in foreground"
+    ) -> bool:
+        """Restart proxy listeners and (if enabled) background keepalive."""
+        lock = self._pause_lock
+        assert lock is not None
+        async with lock:
+            with self._lock:
+                if not self._paused_for_hotspot:
+                    return True
+            try:
+                await self._start_proxy_servers()
+            except OSError as e:
+                with self._lock:
+                    self._last_resume_error = str(e)
+                logging.getLogger("socks5").error("Failed to resume proxy listeners: %s", e)
+                return False
+
+            # Re-read latest keepalive/screen settings after awaiting server startup so
+            # live dashboard toggles during resume are never lost.
+            with self._lock:
+                want_ka = self.settings["keepalive"]
+                want_screen = self.settings["keep_screen_on"]
+            if want_ka:
+                await asyncio.to_thread(self.keepalive.start)
+            else:
+                await asyncio.to_thread(self.keepalive.stop)
+            if want_screen or (
+                ashell.is_pythonista() and not self.keepalive.status()["active"]
+            ):
+                awake.set_screen_idle_disabled(True)
+
+            with self._lock:
+                self._paused_for_hotspot = False
+                self._waiting_for_foreground = False
+                self._hotspot_lost_at = None
+                self._last_resume_error = None
+            logging.getLogger("socks5").info(
+                "%s; resumed proxy%s",
+                reason,
+                " and background keepalive" if want_ka else "",
+            )
+            return True
+
+    async def _sync_runtime_state(self, *, immediate_pause: bool = False) -> tuple[bool, str | None]:
+        """Reconcile pause/resume and keepalive state after a live settings update."""
+        with self._lock:
+            auto_stop = self.settings["auto_stop_without_hotspot"]
+            paused = self._paused_for_hotspot
+            hotspot_on = self.net_state.proxy_iface_kind == "hotspot"
+
+        if not auto_stop:
+            with self._lock:
+                self._hotspot_lost_at = None
+                self._waiting_for_foreground = False
+            if paused:
+                ok = await self._resume_from_hotspot(reason="Auto-stop without Hotspot disabled")
+                if not ok:
+                    with self._lock:
+                        return False, self._last_resume_error
+        elif paused:
+            if hotspot_on:
+                fg = await asyncio.to_thread(self._check_foreground)
+                if fg:
+                    ok = await self._resume_from_hotspot()
+                    if not ok:
+                        with self._lock:
+                            return False, self._last_resume_error
+                else:
+                    with self._lock:
+                        self._waiting_for_foreground = True
+                    return True, None
+            else:
+                return True, None
+        elif immediate_pause and not hotspot_on:
+            await self._pause_for_hotspot()
+            return True, None
+
+        # Not paused (including after a concurrent or just-completed resume):
+        # synchronize the latest keepalive toggle cleanly under _pause_lock.
+        lock = self._pause_lock
+        assert lock is not None
+        async with lock:
+            with self._lock:
+                if self._paused_for_hotspot:
+                    return True, None
+                want_ka = self.settings["keepalive"]
+            if want_ka:
+                await asyncio.to_thread(self.keepalive.start)
+            else:
+                await asyncio.to_thread(self.keepalive.stop)
+        return True, None
 
     def apply_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         filtered = {k: v for k, v in patch.items() if k in self._LIVE_MUTABLE_KEYS}
@@ -696,14 +886,7 @@ class ProxyApp:
                 self._tailnet_networks = parsed
             current = dict(self.settings)
 
-        # Apply keepalive toggle live
-        if "keepalive" in filtered:
-            if current["keepalive"]:
-                self.keepalive.start()
-            else:
-                self.keepalive.stop()
-
-        # Re-apply routing/DNS/suffixes immediately
+        # Re-apply routing/DNS/suffixes immediately (updates net_state before hotspot check)
         suffixes = list(current["tailnet_dns_suffixes"])
         plain = current["plain_hostnames_via_phone"]
         ns, _ = self.refresh_network()
@@ -720,6 +903,35 @@ class ProxyApp:
                 plain_hostnames_via_system_dns=plain,
                 pinned_mode=is_pinned,
             )
+
+        # Apply keepalive and auto-stop-without-hotspot transitions safely
+        loop = self._loop
+        if loop is not None and loop.is_running() and self._pause_lock is not None:
+            immediate_pause = "auto_stop_without_hotspot" in filtered
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                loop.create_task(self._sync_runtime_state(immediate_pause=immediate_pause))
+            else:
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._sync_runtime_state(immediate_pause=immediate_pause), loop
+                )
+                try:
+                    ok, err = fut.result(timeout=6.0)
+                    if not ok:
+                        return {"ok": False, "message": "Settings saved, but could not resume proxy: %s" % err}
+                except Exception as e:
+                    logging.getLogger("socks5").warning("Settings sync timed out: %s", e)
+        elif "keepalive" in filtered:
+            with self._lock:
+                paused = self._paused_for_hotspot
+            if current["keepalive"] and not paused:
+                self.keepalive.start()
+            else:
+                self.keepalive.stop()
+
         return {"ok": True, "message": "Settings updated"}
 
     def handle_action(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -758,28 +970,30 @@ class ProxyApp:
         return {"ok": False, "message": "Unknown action"}
 
     async def _watchdog_loop(self, stop_event: asyncio.Event) -> None:
-        """Monitors network changes and recovers listeners if iOS suspends a-Shell."""
+        """Monitors network changes, hotspot auto-stop/resume, and recovers listeners after suspension."""
         last_wall = time.time()
         last_probe = time.monotonic()
         misses = {"socks": 0, "http": 0, "wpad": 0, "ui": 0}
+        suspend_threshold = max(4.0, self.watchdog_interval * 2.0)
 
         while not stop_event.is_set():
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+                await asyncio.wait_for(stop_event.wait(), timeout=self.watchdog_interval)
                 return
             except asyncio.TimeoutError:
                 pass
 
             now_wall = time.time()
-            suspended = (now_wall - last_wall) > 4.0
+            wall_gap = now_wall - last_wall
+            suspended = wall_gap > suspend_threshold
             last_wall = now_wall
             if suspended:
                 logging.getLogger("socks5").info(
-                    "Detected iOS suspension (%.0fs); verifying listeners", now_wall - (last_wall - 2.0)
+                    "Detected iOS suspension (%.0fs); verifying listeners", wall_gap
                 )
 
             # Refresh interfaces & async IPv6 reachability probe
-            _, unprobed_v6 = self.refresh_network()
+            ns, unprobed_v6 = self.refresh_network()
             if unprobed_v6:
                 ok, err = await netinfo.probe_ipv6_connectivity(unprobed_v6, timeout=2.0)
                 self._ipv6_cache[unprobed_v6] = (ok, err)
@@ -787,7 +1001,54 @@ class ProxyApp:
                     self._ipv6_failed_at[unprobed_v6] = time.monotonic()
                 else:
                     self._ipv6_failed_at.pop(unprobed_v6, None)
-                self.refresh_network()
+                ns, _ = self.refresh_network()
+
+            # Auto-stop proxy & keepalive when Personal Hotspot turns off;
+            # resume automatically once Hotspot is back on and a-Shell is in foreground.
+            now_mono = time.monotonic()
+            with self._lock:
+                auto_stop = self.settings["auto_stop_without_hotspot"]
+                paused = self._paused_for_hotspot
+            hotspot_on = ns.proxy_iface_kind == "hotspot"
+
+            just_resumed = False
+            if not auto_stop:
+                with self._lock:
+                    self._hotspot_lost_at = None
+                    self._waiting_for_foreground = False
+                if paused:
+                    if await self._resume_from_hotspot(reason="Auto-stop without Hotspot disabled"):
+                        misses["socks"] = misses["http"] = misses["wpad"] = 0
+                        just_resumed = True
+            elif not paused:
+                if hotspot_on:
+                    with self._lock:
+                        self._hotspot_lost_at = None
+                else:
+                    should_pause = False
+                    with self._lock:
+                        if self._hotspot_lost_at is None:
+                            self._hotspot_lost_at = now_mono
+                        if (now_mono - self._hotspot_lost_at) >= self.hotspot_loss_grace:
+                            should_pause = True
+                    if should_pause:
+                        await self._pause_for_hotspot()
+                        misses["socks"] = misses["http"] = misses["wpad"] = 0
+            else:
+                if hotspot_on:
+                    fg = await asyncio.to_thread(self._check_foreground)
+                    if fg:
+                        with self._lock:
+                            self._waiting_for_foreground = False
+                        if await self._resume_from_hotspot():
+                            misses["socks"] = misses["http"] = misses["wpad"] = 0
+                            just_resumed = True
+                    else:
+                        with self._lock:
+                            self._waiting_for_foreground = True
+                else:
+                    with self._lock:
+                        self._waiting_for_foreground = False
 
             # Probe listeners immediately after suspension, otherwise every 6 seconds
             now_mono = time.monotonic()
@@ -796,40 +1057,59 @@ class ProxyApp:
             last_probe = now_mono
             threshold = 1 if suspended else 2
 
-            checks = [
-                ("socks", self.settings["socks_port"], self.socks_server.restart),
-                ("http", self.settings["http_port"], self.http_server.restart),
-            ]
-            for name, port, restart_coro in checks:
-                ok = await asyncio.to_thread(_probe_tcp_port, self.listen_bind, port, 1.0)
-                if ok:
-                    misses[name] = 0
-                else:
-                    misses[name] += 1
-                    if misses[name] >= threshold:
-                        try:
-                            await restart_coro()
-                            misses[name] = 0
-                            with self._lock:
-                                self._recoveries += 1
-                            logging.getLogger("socks5").info("Recovered %s listener on port %d", name, port)
-                        except OSError as e:
-                            logging.getLogger("socks5").error("Failed to recover %s listener: %s", name, e)
+            with self._lock:
+                paused_now = self._paused_for_hotspot
 
-            wpad_ok = await asyncio.to_thread(_probe_tcp_port, self.listen_bind, self.settings["wpad_port"], 1.0)
-            if wpad_ok:
-                misses["wpad"] = 0
-            else:
-                misses["wpad"] += 1
-                if misses["wpad"] >= threshold:
-                    try:
-                        await asyncio.to_thread(self.wpad_server.restart)
-                        misses["wpad"] = 0
-                        with self._lock:
-                            self._recoveries += 1
-                        logging.getLogger("socks5").info("Recovered WPAD listener")
-                    except OSError as e:
-                        logging.getLogger("socks5").error("Failed to recover WPAD listener: %s", e)
+            if not paused_now and not just_resumed:
+                checks = [
+                    ("socks", self.settings["socks_port"], self.socks_server.restart),
+                    ("http", self.settings["http_port"], self.http_server.restart),
+                ]
+                for name, port, restart_coro in checks:
+                    ok = await asyncio.to_thread(_probe_tcp_port, self.listen_bind, port, 1.0)
+                    if ok:
+                        misses[name] = 0
+                    else:
+                        misses[name] += 1
+                        if misses[name] >= threshold:
+                            lock = self._pause_lock
+                            assert lock is not None
+                            async with lock:
+                                with self._lock:
+                                    if self._paused_for_hotspot:
+                                        misses[name] = 0
+                                        continue
+                                try:
+                                    await restart_coro()
+                                    misses[name] = 0
+                                    with self._lock:
+                                        self._recoveries += 1
+                                    logging.getLogger("socks5").info("Recovered %s listener on port %d", name, port)
+                                except OSError as e:
+                                    logging.getLogger("socks5").error("Failed to recover %s listener: %s", name, e)
+
+                wpad_ok = await asyncio.to_thread(_probe_tcp_port, self.listen_bind, self.settings["wpad_port"], 1.0)
+                if wpad_ok:
+                    misses["wpad"] = 0
+                else:
+                    misses["wpad"] += 1
+                    if misses["wpad"] >= threshold:
+                        lock = self._pause_lock
+                        assert lock is not None
+                        async with lock:
+                            with self._lock:
+                                skip_wpad = self._paused_for_hotspot
+                            if skip_wpad:
+                                misses["wpad"] = 0
+                            else:
+                                try:
+                                    await asyncio.to_thread(self.wpad_server.restart)
+                                    misses["wpad"] = 0
+                                    with self._lock:
+                                        self._recoveries += 1
+                                    logging.getLogger("socks5").info("Recovered WPAD listener")
+                                except OSError as e:
+                                    logging.getLogger("socks5").error("Failed to recover WPAD listener: %s", e)
 
             ui_ok = await asyncio.to_thread(self.webui.answers, 1.0)
             if ui_ok:
@@ -896,6 +1176,7 @@ class ProxyApp:
 
     async def run(self) -> int:
         self._loop = asyncio.get_running_loop()
+        self._pause_lock = asyncio.Lock()
         stop_event = asyncio.Event()
         self._stop_event = stop_event
 
@@ -906,7 +1187,7 @@ class ProxyApp:
                 pass
 
         # Initial network detection & optional async IPv6 probe
-        _, unprobed_v6 = self.refresh_network()
+        ns, unprobed_v6 = self.refresh_network()
         if unprobed_v6:
             ok, err = await netinfo.probe_ipv6_connectivity(unprobed_v6, timeout=2.0)
             self._ipv6_cache[unprobed_v6] = (ok, err)
@@ -914,42 +1195,53 @@ class ProxyApp:
                 self._ipv6_failed_at[unprobed_v6] = time.monotonic()
             else:
                 self._ipv6_failed_at.pop(unprobed_v6, None)
-            self.refresh_network()
+            ns, _ = self.refresh_network()
 
-        # Bind all servers upfront so port errors fail fast with a clear message.
-        try:
-            await self.socks_server.start()
-        except OSError as e:
-            print(
-                "Error: could not bind SOCKS5 port %d on %s: %s\n"
-                "Tip: another proxy may be running (try `socks5 stop` or `--socks-port`)."
-                % (self.settings["socks_port"], self.listen_bind, e),
-                file=sys.stderr,
-            )
-            return 1
+        start_paused = (
+            self.settings["auto_stop_without_hotspot"]
+            and ns.proxy_iface_kind != "hotspot"
+        )
 
-        try:
-            await self.http_server.start()
-        except OSError as e:
-            await self.socks_server.stop()
-            print(
-                "Error: could not bind HTTP proxy port %d on %s: %s"
-                % (self.settings["http_port"], self.listen_bind, e),
-                file=sys.stderr,
-            )
-            return 1
+        if start_paused:
+            with self._lock:
+                self._paused_for_hotspot = True
+                self._waiting_for_foreground = False
+                self._hotspot_lost_at = None
+        else:
+            # Bind all servers upfront so port errors fail fast with a clear message.
+            try:
+                await self.socks_server.start()
+            except OSError as e:
+                print(
+                    "Error: could not bind SOCKS5 port %d on %s: %s\n"
+                    "Tip: another proxy may be running (try `socks5 stop` or `--socks-port`)."
+                    % (self.settings["socks_port"], self.listen_bind, e),
+                    file=sys.stderr,
+                )
+                return 1
 
-        try:
-            self.wpad_server.start()
-        except OSError as e:
-            await self.socks_server.stop()
-            await self.http_server.stop()
-            print(
-                "Error: could not bind WPAD port %d on %s: %s"
-                % (self.settings["wpad_port"], self.listen_bind, e),
-                file=sys.stderr,
-            )
-            return 1
+            try:
+                await self.http_server.start()
+            except OSError as e:
+                await self.socks_server.stop()
+                print(
+                    "Error: could not bind HTTP proxy port %d on %s: %s"
+                    % (self.settings["http_port"], self.listen_bind, e),
+                    file=sys.stderr,
+                )
+                return 1
+
+            try:
+                self.wpad_server.start()
+            except OSError as e:
+                await self.socks_server.stop()
+                await self.http_server.stop()
+                print(
+                    "Error: could not bind WPAD port %d on %s: %s"
+                    % (self.settings["wpad_port"], self.listen_bind, e),
+                    file=sys.stderr,
+                )
+                return 1
 
         try:
             self.webui.start()
@@ -957,13 +1249,14 @@ class ProxyApp:
         except OSError as e:
             logging.getLogger("webui").warning("Dashboard could not start: %s", e)
 
-        # Start background keepalive (and Pythonista/opt-in screen awake)
-        if self.settings["keepalive"]:
-            self.keepalive.start()
-        if self.settings["keep_screen_on"] or (
-            ashell.is_pythonista() and not self.keepalive.status()["active"]
-        ):
-            awake.set_screen_idle_disabled(True)
+        # Start background keepalive (and Pythonista/opt-in screen awake) when not paused
+        if not start_paused:
+            if self.settings["keepalive"]:
+                self.keepalive.start()
+            if self.settings["keep_screen_on"] or (
+                ashell.is_pythonista() and not self.keepalive.status()["active"]
+            ):
+                awake.set_screen_idle_disabled(True)
 
         root_logger = logging.getLogger()
         root_logger.addHandler(self.stats)
@@ -1019,8 +1312,25 @@ def _cmd_status() -> int:
     if not st:
         print("SOCKS5 proxy is running on control port %d." % port)
         return 0
-    ka = "active" if st["keepalive"]["active"] else ("off" if not st["keepalive"]["enabled"] else "unavailable")
-    print("iOS-SOCKS-Server v%s — Running (%ds)" % (st["version"], st["stats"]["uptime_seconds"]))
+    proxy_st = st.get("proxy") or {}
+    paused = bool(proxy_st.get("paused"))
+    if paused and st.get("settings", {}).get("keepalive"):
+        ka = "paused (hotspot off)"
+    elif st["keepalive"]["active"]:
+        ka = "active"
+    elif not st["keepalive"]["enabled"]:
+        ka = "off"
+    else:
+        ka = "unavailable"
+    if paused:
+        run_label = (
+            "Paused (open %s to resume)" % st.get("app_name", "a-Shell")
+            if proxy_st.get("waiting_for_foreground")
+            else "Paused (waiting for Hotspot)"
+        )
+    else:
+        run_label = "Running (%ds)" % st["stats"]["uptime_seconds"]
+    print("iOS-SOCKS-Server v%s — %s" % (st["version"], run_label))
     print("Keepalive:  %s" % ka)
     print("Network:    %s (%s)" % (st["network"]["kind"] or "waiting", st["network"]["proxy_host"]))
     print("PAC URL:    %s" % st["urls"]["pac"])
@@ -1078,6 +1388,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("-V", "--version", action="store_true", help="Print version and exit")
     p.add_argument("--cli", "--no-ui", dest="no_ui", action="store_true", help="Run terminal dashboard without opening a-Shell browser")
     p.add_argument("--no-keepalive", action="store_true", help="Disable silent audio background keepalive")
+    p.add_argument(
+        "--hotspot-auto",
+        "--auto-stop-without-hotspot",
+        dest="auto_stop_without_hotspot",
+        action="store_true",
+        default=None,
+        help="Auto-stop proxy & keepalive when Personal Hotspot turns off and resume in foreground (default: on)",
+    )
+    p.add_argument(
+        "--no-hotspot-auto",
+        "--no-auto-stop-without-hotspot",
+        dest="auto_stop_without_hotspot",
+        action="store_false",
+        help="Keep proxy & keepalive running even when Personal Hotspot is off (e.g. shared Wi-Fi)",
+    )
     p.add_argument("--keep-screen-on", action="store_true", help="Disable screen auto-lock where supported")
     p.add_argument("--routing", choices=("auto", "system", "pinned"), help="Override outgoing routing mode")
     p.add_argument("--listen", help='Listen host ("auto", "0.0.0.0", or IP)')

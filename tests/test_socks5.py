@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
@@ -67,6 +68,7 @@ class TestValidateAndState(unittest.TestCase):
                     "socks_port": 999999,
                     "http_port": 8123,
                     "keepalive": False,
+                    "auto_stop_without_hotspot": False,
                     "tailnet_routes": [" 192.168.1.0/24 ", ""],
                 }
             )
@@ -74,13 +76,24 @@ class TestValidateAndState(unittest.TestCase):
             self.assertEqual(clean["socks_port"], 9876)
             self.assertEqual(clean["http_port"], 8123)
             self.assertFalse(clean["keepalive"])
+            self.assertFalse(clean["auto_stop_without_hotspot"])
             self.assertEqual(clean["tailnet_routes"], ["192.168.1.0/24"])
 
-            saved = state.save_settings({"keepalive": False, "outgoing_routing": "system"})
+            # Default is True, and non-bool values fall back to default True
+            self.assertTrue(state.normalize_settings({})["auto_stop_without_hotspot"])
+            self.assertTrue(
+                state.normalize_settings({"auto_stop_without_hotspot": "no"})["auto_stop_without_hotspot"]
+            )
+
+            saved = state.save_settings(
+                {"keepalive": False, "auto_stop_without_hotspot": False, "outgoing_routing": "system"}
+            )
             self.assertFalse(saved["keepalive"])
+            self.assertFalse(saved["auto_stop_without_hotspot"])
             loaded = state.load_settings()
             self.assertEqual(loaded["outgoing_routing"], "system")
             self.assertFalse(loaded["keepalive"])
+            self.assertFalse(loaded["auto_stop_without_hotspot"])
         finally:
             if old is None:
                 os.environ.pop("IOS_SOCKS_HOME", None)
@@ -185,6 +198,29 @@ class TestKeepAlive(unittest.TestCase):
         self.assertGreaterEqual(len(attempts), 2)
         ka.stop()
 
+    def test_uikit_foreground_probe_states(self):
+        # On macOS/Linux (non-iOS), UIKit is unavailable and is_foreground() returns None.
+        self.assertIsNone(awake.is_foreground())
+
+        probe = awake._UIKitAppState()
+        probe._loaded = True
+        probe._unavailable = True
+        self.assertIsNone(probe.is_foreground())
+
+        # Simulate iOS UIKit available with Active (0), Inactive (1), Background (2), and timeout (None)
+        probe2 = awake._UIKitAppState()
+        probe2._loaded = True
+        probe2._unavailable = False
+        probe2._app = 0x1234
+        with mock.patch.object(probe2, "_on_main", return_value=(True, awake.UI_APPLICATION_STATE_ACTIVE)):
+            self.assertIs(probe2.is_foreground(), True)
+        with mock.patch.object(probe2, "_on_main", return_value=(True, awake.UI_APPLICATION_STATE_INACTIVE)):
+            self.assertIs(probe2.is_foreground(), False)
+        with mock.patch.object(probe2, "_on_main", return_value=(True, awake.UI_APPLICATION_STATE_BACKGROUND)):
+            self.assertIs(probe2.is_foreground(), False)
+        with mock.patch.object(probe2, "_on_main", return_value=(False, None)):
+            self.assertIs(probe2.is_foreground(), False)
+
 
 class TestNetInfo(unittest.TestCase):
     def test_real_ifaddrs_runs(self):
@@ -224,6 +260,16 @@ class TestNetInfo(unittest.TestCase):
         ns = netinfo.detect_network(interfaces=ifaces)
         self.assertEqual(ns.proxy_iface_kind, "hotspot")
         self.assertEqual(ns.outgoing_routing, "system")
+
+    def test_joining_other_iphone_hotspot_not_classified_as_local_hotspot(self):
+        ifaces = [
+            _mk_iface("en0", socket.AF_INET, "172.20.10.2", "255.255.255.240"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.50.0.1"),
+        ]
+        ns = netinfo.detect_network(interfaces=ifaces)
+        self.assertEqual(ns.proxy_iface_kind, "wifi")
+        self.assertEqual(ns.proxy_host, "172.20.10.2")
+        self.assertEqual(ns.outgoing_routing, "pinned")
 
     def test_shared_wifi_pins_to_cellular_not_awdl(self):
         ifaces = [
@@ -782,6 +828,362 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
             self.assertEqual(out.returncode, 0)
             self.assertIn(VERSION, out.stdout)
         finally:
+            state.remove_tree(tmp)
+
+
+class TestHotspotAutoStop(unittest.IsolatedAsyncioTestCase):
+    async def _wait_until(self, predicate, timeout: float = 4.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            await asyncio.sleep(0.03)
+        self.fail("Condition not met within %.1fs" % timeout)
+
+    def _make_fake_keepalive(self):
+        class _DummySilence:
+            def check(self):
+                return False
+
+            def close(self):
+                pass
+
+        return awake.KeepAlive(silence_factory=_DummySilence, poll_interval=0.05)
+
+    def _free_ports(self, n: int) -> list[int]:
+        ports: list[int] = []
+        sockets_kept: list[socket.socket] = []
+        try:
+            for _ in range(n):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.bind(("127.0.0.1", 0))
+                ports.append(s.getsockname()[1])
+                sockets_kept.append(s)
+        finally:
+            for s in sockets_kept:
+                s.close()
+        return ports
+
+    async def test_hotspot_off_stops_and_resumes_only_in_foreground(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_hs_")
+        old_home = os.environ.get("IOS_SOCKS_HOME")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+
+        hotspot_ifaces = [
+            _mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0"),
+            _mk_iface("bridge100", socket.AF_INET, "172.20.10.1", "255.255.255.240"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.99.0.5", "255.255.255.0"),
+        ]
+        no_hotspot_ifaces = [
+            _mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.99.0.5", "255.255.255.0"),
+        ]
+        current_ifaces = {"list": hotspot_ifaces}
+        fg_state = {"value": True}
+
+        sp, hp, wp = self._free_ports(3)
+        cfg = state.normalize_settings(
+            {
+                "listen_host": "127.0.0.1",
+                "socks_port": sp,
+                "http_port": hp,
+                "wpad_port": wp,
+                "keepalive": True,
+                "auto_stop_without_hotspot": True,
+            }
+        )
+
+        with mock.patch.object(netinfo, "read_interfaces", side_effect=lambda: list(current_ifaces["list"])):
+            app = socks5.ProxyApp(
+                cfg,
+                use_ui=False,
+                foreground_probe=lambda: fg_state["value"],
+                hotspot_loss_grace=0.25,
+                watchdog_interval=0.06,
+            )
+            app.keepalive = self._make_fake_keepalive()
+            app.stats.render_forever = lambda stop_event=None: stop_event.wait()
+
+            run_task = asyncio.create_task(app.run())
+            try:
+                # 1) Starts active while Hotspot is ON
+                await self._wait_until(lambda: socks5._probe_tcp_port("127.0.0.1", sp, 0.2))
+                self.assertTrue(socks5._probe_tcp_port("127.0.0.1", hp, 0.2))
+                self.assertTrue(socks5._probe_tcp_port("127.0.0.1", wp, 0.2))
+                self.assertTrue(app.keepalive.status()["active"])
+                self.assertFalse(app.api_state()["proxy"]["paused"])
+
+                # 2) Brief drop (< grace) does NOT pause
+                current_ifaces["list"] = no_hotspot_ifaces
+                await asyncio.sleep(0.1)
+                current_ifaces["list"] = hotspot_ifaces
+                await asyncio.sleep(0.15)
+                self.assertFalse(app.api_state()["proxy"]["paused"])
+                self.assertTrue(app.keepalive.status()["active"])
+
+                # 3) Sustained Hotspot OFF (in background) -> stops proxy & keepalive, WebUI stays up
+                fg_state["value"] = False
+                current_ifaces["list"] = no_hotspot_ifaces
+                await self._wait_until(lambda: app.api_state()["proxy"]["paused"])
+                self.assertFalse(socks5._probe_tcp_port("127.0.0.1", sp, 0.2))
+                self.assertFalse(socks5._probe_tcp_port("127.0.0.1", hp, 0.2))
+                self.assertFalse(socks5._probe_tcp_port("127.0.0.1", wp, 0.2))
+                self.assertFalse(app.keepalive.status()["active"])
+                self.assertFalse(app.keepalive.status()["enabled"])
+                self.assertTrue(app.webui.answers(0.5))
+
+                # 4) Hotspot returns while a-Shell is in BACKGROUND -> stays paused, waiting_for_foreground=True
+                current_ifaces["list"] = hotspot_ifaces
+                await self._wait_until(lambda: app.api_state()["proxy"]["waiting_for_foreground"])
+                await asyncio.sleep(0.2)
+                st = app.api_state()
+                self.assertTrue(st["proxy"]["paused"])
+                self.assertTrue(st["proxy"]["waiting_for_foreground"])
+                self.assertFalse(app.keepalive.status()["active"])
+                self.assertFalse(socks5._probe_tcp_port("127.0.0.1", sp, 0.2))
+
+                # 5) a-Shell comes to FOREGROUND -> proxy & keepalive fire back up!
+                fg_state["value"] = True
+                await self._wait_until(lambda: not app.api_state()["proxy"]["paused"])
+                self.assertTrue(socks5._probe_tcp_port("127.0.0.1", sp, 0.2))
+                self.assertTrue(socks5._probe_tcp_port("127.0.0.1", hp, 0.2))
+                self.assertTrue(socks5._probe_tcp_port("127.0.0.1", wp, 0.2))
+                self.assertTrue(app.keepalive.status()["active"])
+                self.assertFalse(app.api_state()["proxy"]["waiting_for_foreground"])
+            finally:
+                app.request_stop()
+                await asyncio.wait_for(run_task, timeout=4.0)
+                if old_home is None:
+                    os.environ.pop("IOS_SOCKS_HOME", None)
+                else:
+                    os.environ["IOS_SOCKS_HOME"] = old_home
+                state.remove_tree(tmp)
+
+    async def test_starts_paused_without_hotspot_and_live_toggles(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_hs2_")
+        old_home = os.environ.get("IOS_SOCKS_HOME")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+
+        hotspot_ifaces = [
+            _mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0"),
+            _mk_iface("bridge100", socket.AF_INET, "172.20.10.1", "255.255.255.240"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.99.0.5", "255.255.255.0"),
+        ]
+        no_hotspot_ifaces = [
+            _mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.99.0.5", "255.255.255.0"),
+        ]
+        current_ifaces = {"list": no_hotspot_ifaces}
+
+        sp, hp, wp = self._free_ports(3)
+        cfg = state.normalize_settings(
+            {
+                "listen_host": "127.0.0.1",
+                "socks_port": sp,
+                "http_port": hp,
+                "wpad_port": wp,
+                "keepalive": True,
+                "auto_stop_without_hotspot": True,
+            }
+        )
+
+        with mock.patch.object(netinfo, "read_interfaces", side_effect=lambda: list(current_ifaces["list"])):
+            app = socks5.ProxyApp(
+                cfg,
+                use_ui=False,
+                foreground_probe=lambda: True,
+                hotspot_loss_grace=0.5,
+                watchdog_interval=0.06,
+            )
+            app.keepalive = self._make_fake_keepalive()
+            app.stats.render_forever = lambda stop_event=None: stop_event.wait()
+
+            run_task = asyncio.create_task(app.run())
+            try:
+                # 1) Launches paused immediately when Hotspot is OFF
+                await self._wait_until(lambda: app.webui.answers(0.2))
+                self.assertTrue(app.api_state()["proxy"]["paused"])
+                self.assertFalse(app.keepalive.status()["active"])
+                self.assertFalse(socks5._probe_tcp_port("127.0.0.1", sp, 0.2))
+
+                # 2) Toggling keepalive ON while paused does NOT activate keepalive yet
+                res = await asyncio.to_thread(app.apply_settings, {"keepalive": True})
+                self.assertTrue(res["ok"])
+                self.assertTrue(app.api_state()["proxy"]["paused"])
+                self.assertFalse(app.keepalive.status()["active"])
+
+                # 3) Disabling auto_stop_without_hotspot resumes immediately even without Hotspot
+                res2 = await asyncio.to_thread(app.apply_settings, {"auto_stop_without_hotspot": False})
+                self.assertTrue(res2["ok"])
+                self.assertFalse(app.api_state()["proxy"]["paused"])
+                self.assertTrue(socks5._probe_tcp_port("127.0.0.1", sp, 0.2))
+                self.assertTrue(app.keepalive.status()["active"])
+
+                # 4) Re-enabling auto_stop_without_hotspot while Hotspot is OFF pauses immediately
+                res3 = await asyncio.to_thread(app.apply_settings, {"auto_stop_without_hotspot": True})
+                self.assertTrue(res3["ok"])
+                self.assertTrue(app.api_state()["proxy"]["paused"])
+                self.assertFalse(socks5._probe_tcp_port("127.0.0.1", sp, 0.2))
+                self.assertFalse(app.keepalive.status()["active"])
+
+                # 5) Turning Hotspot ON in foreground resumes automatically; respects keepalive=False if set
+                res4 = await asyncio.to_thread(app.apply_settings, {"keepalive": False})
+                self.assertTrue(res4["ok"])
+                current_ifaces["list"] = hotspot_ifaces
+                await self._wait_until(lambda: not app.api_state()["proxy"]["paused"])
+                self.assertTrue(socks5._probe_tcp_port("127.0.0.1", sp, 0.2))
+                self.assertFalse(app.keepalive.status()["active"])
+            finally:
+                app.request_stop()
+                await asyncio.wait_for(run_task, timeout=4.0)
+                if old_home is None:
+                    os.environ.pop("IOS_SOCKS_HOME", None)
+                else:
+                    os.environ["IOS_SOCKS_HOME"] = old_home
+                state.remove_tree(tmp)
+
+    def test_cli_hotspot_auto_flag(self):
+        parser = socks5.build_arg_parser()
+        self.assertIsNone(parser.parse_args([]).auto_stop_without_hotspot)
+        self.assertIs(parser.parse_args(["--hotspot-auto"]).auto_stop_without_hotspot, True)
+        self.assertIs(parser.parse_args(["--auto-stop-without-hotspot"]).auto_stop_without_hotspot, True)
+        self.assertIs(parser.parse_args(["--no-hotspot-auto"]).auto_stop_without_hotspot, False)
+        self.assertIs(parser.parse_args(["--no-auto-stop-without-hotspot"]).auto_stop_without_hotspot, False)
+
+    async def test_wpad_recovery_does_not_deadlock(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_wpad_rec_")
+        old_home = os.environ.get("IOS_SOCKS_HOME")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+        sp, hp, wp = self._free_ports(3)
+        cfg = state.normalize_settings(
+            {
+                "listen_host": "127.0.0.1",
+                "socks_port": sp,
+                "http_port": hp,
+                "wpad_port": wp,
+                "keepalive": False,
+                "auto_stop_without_hotspot": False,
+            }
+        )
+        restarted = threading.Event()
+        orig_probe = socks5._probe_tcp_port
+        fail_wpad = {"on": False}
+
+        def fake_probe(host, port, timeout=1.0):
+            if port == wp and fail_wpad["on"]:
+                return False
+            return orig_probe(host, port, timeout)
+
+        try:
+            with mock.patch.object(socks5, "_probe_tcp_port", side_effect=fake_probe):
+                app = socks5.ProxyApp(cfg, use_ui=False, watchdog_interval=0.05)
+                orig_restart = app.wpad_server.restart
+
+                def tracked_restart():
+                    orig_restart()
+                    fail_wpad["on"] = False
+                    restarted.set()
+
+                app.wpad_server.restart = tracked_restart
+                app.stats.render_forever = lambda stop_event=None: stop_event.wait()
+
+                # Trigger immediate probe cycle by simulating wall-clock jump once running
+                real_time = time.time
+                wall_offset = {"sec": 0.0}
+
+                with mock.patch.object(socks5.time, "time", side_effect=lambda: real_time() + wall_offset["sec"]):
+                    run_task = asyncio.create_task(app.run())
+                    try:
+                        await self._wait_until(lambda: orig_probe("127.0.0.1", wp, 0.2))
+                        fail_wpad["on"] = True
+                        wall_offset["sec"] = 10.0  # simulate suspension so threshold=1 & immediate probe
+                        await self._wait_until(restarted.is_set, timeout=3.0)
+                        await self._wait_until(lambda: app.api_state()["network"]["recoveries"] >= 1, timeout=2.0)
+                    finally:
+                        app.request_stop()
+                        await asyncio.wait_for(run_task, timeout=4.0)
+        finally:
+            if old_home is None:
+                os.environ.pop("IOS_SOCKS_HOME", None)
+            else:
+                os.environ["IOS_SOCKS_HOME"] = old_home
+            state.remove_tree(tmp)
+
+    async def test_keepalive_toggle_during_resume_not_lost(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_ka_race_")
+        old_home = os.environ.get("IOS_SOCKS_HOME")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+        hotspot_ifaces = [
+            _mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0"),
+            _mk_iface("bridge100", socket.AF_INET, "172.20.10.1", "255.255.255.240"),
+        ]
+        no_hotspot_ifaces = [_mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0")]
+        current_ifaces = {"list": no_hotspot_ifaces}
+        sp, hp, wp = self._free_ports(3)
+        cfg = state.normalize_settings(
+            {
+                "listen_host": "127.0.0.1",
+                "socks_port": sp,
+                "http_port": hp,
+                "wpad_port": wp,
+                "keepalive": True,
+                "auto_stop_without_hotspot": True,
+            }
+        )
+        start_entered = asyncio.Event()
+        release_start = asyncio.Event()
+
+        try:
+            with mock.patch.object(netinfo, "read_interfaces", side_effect=lambda: list(current_ifaces["list"])):
+                app = socks5.ProxyApp(
+                    cfg,
+                    use_ui=False,
+                    foreground_probe=lambda: True,
+                    hotspot_loss_grace=0.5,
+                    watchdog_interval=0.05,
+                )
+                app.keepalive = self._make_fake_keepalive()
+                app.stats.render_forever = lambda stop_event=None: stop_event.wait()
+                orig_socks_start = app.socks_server.start
+
+                async def delayed_socks_start():
+                    start_entered.set()
+                    await release_start.wait()
+                    return await orig_socks_start()
+
+                app.socks_server.start = delayed_socks_start
+
+                run_task = asyncio.create_task(app.run())
+                try:
+                    await self._wait_until(lambda: app.webui.answers(0.2))
+                    self.assertTrue(app.api_state()["proxy"]["paused"])
+
+                    # Trigger auto-resume and pause mid-startup
+                    current_ifaces["list"] = hotspot_ifaces
+                    await asyncio.wait_for(start_entered.wait(), timeout=3.0)
+
+                    # Toggle keepalive OFF from a worker thread while resume is mid-flight
+                    apply_task = asyncio.create_task(
+                        asyncio.to_thread(app.apply_settings, {"keepalive": False})
+                    )
+                    await asyncio.sleep(0.08)
+                    release_start.set()
+                    res = await asyncio.wait_for(apply_task, timeout=4.0)
+                    self.assertTrue(res["ok"])
+
+                    await self._wait_until(lambda: not app.api_state()["proxy"]["paused"])
+                    self.assertFalse(app.settings["keepalive"])
+                    self.assertFalse(app.keepalive.status()["active"])
+                    self.assertFalse(app.keepalive.status()["enabled"])
+                finally:
+                    release_start.set()
+                    app.request_stop()
+                    await asyncio.wait_for(run_task, timeout=4.0)
+        finally:
+            if old_home is None:
+                os.environ.pop("IOS_SOCKS_HOME", None)
+            else:
+                os.environ["IOS_SOCKS_HOME"] = old_home
             state.remove_tree(tmp)
 
 

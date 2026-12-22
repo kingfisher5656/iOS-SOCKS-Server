@@ -20,6 +20,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "use_phone_vpn": True,             # In pinned mode, prefer non-Tailscale VPN over cellular
     "use_system_dns": "auto",          # "auto", True, False
     "keepalive": True,                 # Silent audio keepalive in a-Shell / iOS
+    "auto_stop_without_hotspot": True,   # Pause proxy & keepalive when Personal Hotspot turns off
     "keep_screen_on": False,           # Prevent screen auto-lock (Pythonista / optional)
     "listen_host": "auto",             # "auto", "0.0.0.0", or explicit IP
     "socks_port": 9876,
@@ -149,6 +150,8 @@ def normalize_settings(saved: Any) -> dict[str, Any]:
         out["use_system_dns"] = usd
     if type(saved.get("keepalive")) is bool:
         out["keepalive"] = saved["keepalive"]
+    if type(saved.get("auto_stop_without_hotspot")) is bool:
+        out["auto_stop_without_hotspot"] = saved["auto_stop_without_hotspot"]
     if type(saved.get("keep_screen_on")) is bool:
         out["keep_screen_on"] = saved["keep_screen_on"]
     if isinstance(saved.get("listen_host"), str) and saved["listen_host"].strip():

@@ -32,6 +32,10 @@ NOTIFY_OTHERS = 1    # AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
 LOOPS = 1            # AVAudioPlayerNodeBufferLoops
 ID = ctypes.c_void_p
 
+UI_APPLICATION_STATE_ACTIVE = 0
+UI_APPLICATION_STATE_INACTIVE = 1
+UI_APPLICATION_STATE_BACKGROUND = 2
+
 
 class UnavailableError(OSError):
     """Permanent platform unavailability (e.g. non-iOS where AVAudioSession doesn't exist)."""
@@ -374,3 +378,166 @@ def set_screen_idle_disabled(disabled: bool) -> bool:
         return False
     except Exception:
         return False
+
+
+class _UIKitAppState:
+    """Queries `UIApplication.sharedApplication.applicationState` on the iOS main thread.
+
+    Uses pure Objective-C `NSInvocation` + `performSelectorOnMainThread:withObject:waitUntilDone:`
+    so the main thread never re-enters Python / acquires the GIL. On non-iOS platforms
+    (macOS, Linux, tests), UIKit is absent and `is_foreground()` returns `None`.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._unavailable = False
+        self._lib: Any = None
+        self._send: int = 0
+        self._ui_app_cls: Any = None
+        self._ns_invocation_cls: Any = None
+        self._app: Any = None
+        self._inflight: threading.Thread | None = None
+        self._protos: dict[tuple[Any, ...], Any] = {}
+
+    def _ensure_loaded(self) -> bool:
+        if self._loaded:
+            return not self._unavailable
+        self._loaded = True
+        try:
+            lib = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+            ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+            ctypes.CDLL("/System/Library/Frameworks/UIKit.framework/UIKit")
+            lib.objc_getClass.restype = ID
+            lib.objc_getClass.argtypes = [ctypes.c_char_p]
+            lib.sel_registerName.restype = ID
+            lib.sel_registerName.argtypes = [ctypes.c_char_p]
+            lib.objc_autoreleasePoolPush.restype = ID
+            lib.objc_autoreleasePoolPop.argtypes = [ID]
+            ui_app_cls = lib.objc_getClass(b"UIApplication")
+            ns_inv_cls = lib.objc_getClass(b"NSInvocation")
+            if not ui_app_cls or not ns_inv_cls:
+                self._unavailable = True
+                return False
+            self._lib = lib
+            self._send = ctypes.cast(lib.objc_msgSend, ID).value
+            self._ui_app_cls = ui_app_cls
+            self._ns_invocation_cls = ns_inv_cls
+            return True
+        except OSError:
+            self._unavailable = True
+            return False
+
+    def _sel(self, name: str) -> Any:
+        return self._lib.sel_registerName(name.encode("ascii"))
+
+    def _call(self, restype: Any, obj: Any, selector: str, *args: tuple[Any, Any]) -> Any:
+        key = (restype,) + tuple(t for t, _ in args)
+        fn = self._protos.get(key)
+        if fn is None:
+            fn = ctypes.CFUNCTYPE(restype, ID, ID, *(t for t, _ in args))(self._send)
+            self._protos[key] = fn
+        return fn(obj, self._sel(selector), *(v for _, v in args))
+
+    def _on_main(self, target: Any, selector: str, ret_type: Any, timeout: float = 2.0) -> tuple[bool, Any]:
+        if self._inflight is not None and self._inflight.is_alive():
+            return False, None
+        self._inflight = None
+
+        pool = self._lib.objc_autoreleasePoolPush()
+        try:
+            sel = self._sel(selector)
+            sig = self._call(ID, target, "methodSignatureForSelector:", (ID, sel))
+            if not sig:
+                return False, None
+            inv = self._call(ID, self._ns_invocation_cls, "invocationWithMethodSignature:", (ID, sig))
+            if not inv:
+                return False, None
+            self._call(None, inv, "setTarget:", (ID, target))
+            self._call(None, inv, "setSelector:", (ID, sel))
+            self._call(None, inv, "retainArguments")
+            self._call(ID, inv, "retain")
+        finally:
+            self._lib.objc_autoreleasePoolPop(pool)
+
+        done = threading.Event()
+        state_lock = threading.Lock()
+        result_box: list[Any] = []
+        timed_out = False
+
+        def _perform() -> None:
+            p = self._lib.objc_autoreleasePoolPush()
+            try:
+                self._call(
+                    None,
+                    inv,
+                    "performSelectorOnMainThread:withObject:waitUntilDone:",
+                    (ID, self._sel("invoke")),
+                    (ID, None),
+                    (ctypes.c_bool, True),
+                )
+                buf = ret_type()
+                self._call(None, inv, "getReturnValue:", (ID, ctypes.addressof(buf)))
+                with state_lock:
+                    if not timed_out:
+                        result_box.append(buf.value)
+            except Exception:
+                pass
+            finally:
+                try:
+                    self._call(None, inv, "release")
+                except Exception:
+                    pass
+                self._lib.objc_autoreleasePoolPop(p)
+                done.set()
+
+        t = threading.Thread(target=_perform, daemon=True, name="uikit-state")
+        t.start()
+        if not done.wait(timeout):
+            with state_lock:
+                if not done.is_set():
+                    timed_out = True
+                    self._inflight = t
+                    return False, None
+        if not result_box:
+            return False, None
+        return True, result_box[0]
+
+    def app_state(self, timeout: float = 2.0) -> int | None:
+        """Return UIApplicationState (0=Active, 1=Inactive, 2=Background), or None."""
+        with self._lock:
+            if not self._ensure_loaded():
+                return None
+            if not self._app:
+                ok, app = self._on_main(self._ui_app_cls, "sharedApplication", ID, timeout=timeout)
+                if not ok or not app:
+                    return None
+                self._app = app
+            ok, val = self._on_main(self._app, "applicationState", ctypes.c_long, timeout=timeout)
+            if not ok or val is None:
+                return None
+            return int(val)
+
+    def is_foreground(self, timeout: float = 2.0) -> bool | None:
+        """Return True if iOS app is foreground-active, False if background/inactive/unresponsive,
+        or None on non-iOS platforms where UIKit is unavailable."""
+        with self._lock:
+            if not self._ensure_loaded():
+                return None
+        state = self.app_state(timeout=timeout)
+        if state is None:
+            return False
+        return state == UI_APPLICATION_STATE_ACTIVE
+
+
+_app_state_probe = _UIKitAppState()
+
+
+def app_state(timeout: float = 2.0) -> int | None:
+    """Return iOS UIApplicationState (0=Active, 1=Inactive, 2=Background), or None."""
+    return _app_state_probe.app_state(timeout=timeout)
+
+
+def is_foreground(timeout: float = 2.0) -> bool | None:
+    """Return True if app is foreground-active on iOS, False if not, or None off iOS."""
+    return _app_state_probe.is_foreground(timeout=timeout)

@@ -323,8 +323,9 @@ def detect_network(
         if name.startswith("bridge"):
             iftypes["bridge"].append(iface)
         elif re.fullmatch(r"en\d+", name):
-            if iface.addr.family == socket.AF_INET and iface_in(iface, HOTSPOT_IPV4_NET):
-                # USB tethering on iOS can expose 172.20.10.x on an en* interface.
+            if iface.addr.family == socket.AF_INET and iface.addr.address == HOTSPOT_DEFAULT_HOST:
+                # USB tethering on iOS exposes the hotspot gateway (172.20.10.1) on an en* interface;
+                # joining another iPhone's hotspot as a Wi-Fi client receives 172.20.10.2+, not .1.
                 iftypes["bridge"].append(iface)
             else:
                 iftypes["en"].append(iface)

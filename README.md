@@ -20,6 +20,7 @@ Inspired by [BariStore](https://github.com/barismd/BariStore)'s a-Shell architec
 That's it! The built-in dashboard opens inside a-Shell with:
 - **1-tap Copy** for PAC URL, SOCKS5, and HTTP Proxy addresses
 - **Silent-audio background keepalive** (mixed with other apps, no Now Playing hijacking) so you can switch apps or lock your screen while tethered devices stay connected
+- **Auto-Stop Without Hotspot (on by default)**: automatically pauses the proxy and releases background keepalive when Personal Hotspot turns off (so iOS can suspend a-Shell and save battery), and resumes both automatically once Hotspot is back on and a-Shell / a-Shell mini is in the foreground (toggle off in Settings for shared Wi-Fi mode)
 - **Start in any order**: start `socks5` *before* or *after* devices join Personal Hotspot, and disconnect/reconnect without restarting
 - **Live settings** saved to `~/Documents/.ios-socks/settings.json` — no editing Python files
 - **Automatic socket recovery** if iOS ever suspends a-Shell during a phone call or interruption
@@ -36,6 +37,7 @@ That's it! The built-in dashboard opens inside a-Shell with:
 | `socks5 stop` | Cleanly stop the running proxy and release background audio. |
 | `socks5 update` | Self-update from GitHub (validates before replacing; add `--force` to reinstall). |
 | `socks5 --no-keepalive` | Run without silent-audio background keepalive. |
+| `socks5 --no-hotspot-auto` | Keep proxy & keepalive running even when Personal Hotspot is off (use `--hotspot-auto` to force on). |
 | `socks5 --routing auto\|system\|pinned` | Override outgoing routing mode for this run. |
 | `socks5 --allow-all` | Listen on all interfaces without the local-client allowlist. |
 
