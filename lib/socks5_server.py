@@ -17,12 +17,15 @@ from .proxy_server import (
     AsyncProxyServer,
     SocketAddress,
     Socks5AddressType,
+    safe_close_writer,
 )
 
 logger = logging.getLogger("socks5")
 
 
 SOCKS_VERSION = 5
+HANDSHAKE_TIMEOUT = 30.0
+MAX_UDP_MAP_ENTRIES = 4096
 
 
 class Socks5Status(IntEnum):
@@ -46,7 +49,7 @@ def encode_address(sockaddr: SocketAddress | None = None) -> bytes:
     try:
         addrbytes = socket.inet_pton(socket.AF_INET, address)
         return struct.pack("!B4sH", Socks5AddressType.IPV4, addrbytes, port)
-    except Exception:
+    except OSError:
         addrbytes = socket.inet_pton(socket.AF_INET6, address)
         return struct.pack("!B16sH", Socks5AddressType.IPV6, addrbytes, port)
 
@@ -86,11 +89,13 @@ class UdpForwarder:
         self.log_tag = log_tag + " [udp]"
         self.server = server
         self.local_address = local_address
+        self.client_conn: asyncio.DatagramTransport | None = None
         self.server_conn_ipv4: asyncio.DatagramTransport | None = None
         self.server_conn_ipv6: asyncio.DatagramTransport | None = None
         self.connections: dict[
             tuple[asyncio.DatagramTransport, SocketAddress], SocketAddress
         ] = {}
+        self._closed = False
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -101,22 +106,50 @@ class UdpForwarder:
 
         connect_host_ipv4 = self.server.connect_host_ipv4
         connect_host_ipv6 = self.server.connect_host_ipv6
+        if self.server.pinned_mode and connect_host_ipv4 is None and connect_host_ipv6 is None:
+            self.close()
+            raise OSError("Pinned routing active but no cellular or VPN interface is available")
+        unpinned = connect_host_ipv4 is None and connect_host_ipv6 is None
 
-        if connect_host_ipv4 is None and connect_host_ipv6 is None:
+        if unpinned:
             connect_host_ipv4 = "0.0.0.0"
             connect_host_ipv6 = "::"
 
         if connect_host_ipv4 is not None:
-            self.server_conn_ipv4, _ = await loop.create_datagram_endpoint(
-                lambda: UdpForwarderProtocol(self.on_server_datagram),
-                local_addr=(connect_host_ipv4, 0),
-            )
+            try:
+                self.server_conn_ipv4, _ = await loop.create_datagram_endpoint(
+                    lambda: UdpForwarderProtocol(self.on_server_datagram),
+                    local_addr=(connect_host_ipv4, 0),
+                )
+            except OSError:
+                self.close()
+                raise
 
         if connect_host_ipv6 is not None:
-            self.server_conn_ipv6, _ = await loop.create_datagram_endpoint(
-                lambda: UdpForwarderProtocol(self.on_server_datagram),
-                local_addr=(connect_host_ipv6, 0),
-            )
+            try:
+                self.server_conn_ipv6, _ = await loop.create_datagram_endpoint(
+                    lambda: UdpForwarderProtocol(self.on_server_datagram),
+                    local_addr=(connect_host_ipv6, 0),
+                )
+            except OSError as e:
+                if unpinned and self.server_conn_ipv4 is not None:
+                    logger.debug("%s: IPv6 UDP unavailable (%s); using IPv4", self.log_tag, e)
+                else:
+                    self.close()
+                    raise
+
+    def _remember_peer(
+        self,
+        transport: asyncio.DatagramTransport,
+        remote_addr: SocketAddress,
+        client_addr: SocketAddress,
+    ) -> None:
+        key = (transport, remote_addr)
+        if key not in self.connections and len(self.connections) >= MAX_UDP_MAP_ENTRIES:
+            # Drop the oldest entry to bound memory on long-lived UDP associations.
+            oldest = next(iter(self.connections))
+            self.connections.pop(oldest, None)
+        self.connections[key] = client_addr
 
     async def on_client_datagram(
         self,
@@ -124,17 +157,23 @@ class UdpForwarder:
         data: bytes,
         client_addr: SocketAddress,
     ) -> None:
+        if self._closed:
+            return
         sockfile = BytesIO(data)
         try:
             # decode header
             _, frag, address_type = self.readstruct(sockfile, "!HBB")
-            assert frag == 0, "UDP fragmentation is not supported"
+            if frag != 0:
+                raise ValueError("UDP fragmentation is not supported")
             address = self.read_addrport(address_type, sockfile)
-            assert address is not None, "Address type is not supported"
+            if address is None:
+                raise ValueError("Address type is not supported")
             payload = sockfile.read()
             self.server.traffic_stats.add_outbound(len(payload))
 
             resolved = await self.server.resolve_address(address_type, address)
+            if self._closed:
+                return
             if (
                 resolved.ipv6
                 and resolved.ipv4
@@ -143,28 +182,41 @@ class UdpForwarder:
             ):
                 # No IPv6 route (e.g. an IPv4-only cellular network): use IPv4
                 resolved.ipv6 = None
-            if resolved.ipv6 and self.server_conn_ipv6:
-                self.connections[self.server_conn_ipv6, resolved.ipv6] = client_addr
+            if (
+                resolved.ipv6
+                and self.server_conn_ipv6
+                and not self.server_conn_ipv6.is_closing()
+            ):
+                self._remember_peer(self.server_conn_ipv6, resolved.ipv6, client_addr)
                 self.server_conn_ipv6.sendto(payload, resolved.ipv6)
-            elif resolved.ipv4 and self.server_conn_ipv4:
-                self.connections[self.server_conn_ipv4, resolved.ipv4] = client_addr
+            elif (
+                resolved.ipv4
+                and self.server_conn_ipv4
+                and not self.server_conn_ipv4.is_closing()
+            ):
+                self._remember_peer(self.server_conn_ipv4, resolved.ipv4, client_addr)
                 self.server_conn_ipv4.sendto(payload, resolved.ipv4)
             else:
-                logging.info(
+                logger.info(
                     "%s: unable to send UDP packet to %s", self.log_tag, address
                 )
         except Exception as e:
-            logging.info("%s: malformed udp packet: %s", self.log_tag, e)
+            logger.info("%s: malformed udp packet: %s", self.log_tag, e)
 
     async def on_server_datagram(
         self, transport: asyncio.DatagramTransport, data: bytes, addr: SocketAddress
     ) -> None:
+        if self._closed or self.client_conn is None or self.client_conn.is_closing():
+            return
         self.server.traffic_stats.add_inbound(len(data))
 
         client_addr = self.connections.get((transport, addr), None)
         if client_addr is None:
-            logging.warning(
-                "%s: got packet from unknown sender %s", self.log_tag, *addr
+            logger.warning(
+                "%s: got packet from unknown sender %s:%s",
+                self.log_tag,
+                addr[0],
+                addr[1],
             )
             return
 
@@ -188,7 +240,7 @@ class UdpForwarder:
             address = socket.inet_ntop(socket.AF_INET, self.readall(sockf, 4))
         elif address_type == Socks5AddressType.DOMAIN:
             domain_length = ord(self.readall(sockf, 1))
-            address = self.readall(sockf, domain_length).decode()
+            address = self.readall(sockf, domain_length).decode("utf-8", "replace")
         elif address_type == Socks5AddressType.IPV6:
             address = socket.inet_ntop(socket.AF_INET6, self.readall(sockf, 16))
         else:
@@ -197,7 +249,10 @@ class UdpForwarder:
         return address, port
 
     def close(self) -> None:
-        self.client_conn.close()
+        self._closed = True
+        self.connections.clear()
+        if self.client_conn:
+            self.client_conn.close()
         if self.server_conn_ipv4:
             self.server_conn_ipv4.close()
         if self.server_conn_ipv6:
@@ -213,37 +268,45 @@ class AsyncSocks5Handler(AsyncProxyHandler):
         self.writer.write(reply)
 
     async def readstruct(self, fmt: str) -> tuple[Any, ...]:
-        data = await self.reader.readexactly(struct.calcsize(fmt))
+        data = await asyncio.wait_for(
+            self.reader.readexactly(struct.calcsize(fmt)),
+            timeout=HANDSHAKE_TIMEOUT,
+        )
         return struct.unpack(fmt, data)
 
     async def _handle(self) -> None:
         # receive client's auth methods
         version, nmethods = await self.readstruct("!BB")
         if version != SOCKS_VERSION:
-            raise Exception(
+            raise ValueError(
                 "Invalid version %r (not configured as unencrypted SOCKS proxy?)"
                 % chr(version)
             )
 
         # get available methods
-        methods = await self.reader.readexactly(nmethods)
+        methods = await asyncio.wait_for(
+            self.reader.readexactly(nmethods), timeout=HANDSHAKE_TIMEOUT
+        )
 
         # accept only NONE auth
         if 0 not in methods:
             # no acceptable methods - fail with method 255
             self.writer.write(struct.pack("!BB", SOCKS_VERSION, 0xFF))
-            raise Exception("Unsupported auth methods %s" % str(methods))
+            await self.writer.drain()
+            raise ValueError("Unsupported auth methods %s" % str(methods))
 
         # send welcome with auth method 0=NONE
         self.writer.write(struct.pack("!BB", SOCKS_VERSION, 0))
+        await self.writer.drain()
         version, cmd, _, address_type = await self.readstruct("!BBBB")
         if version != SOCKS_VERSION:
-            raise Exception("Invalid version %r after auth" % chr(version))
+            raise ValueError("Invalid version %r after auth" % chr(version))
 
         address = await self.read_addrport(address_type)
         if address is None:
             self.send_reply(Socks5Status.EAFNOSUPPORT)
-            raise Exception("Unsupported address type %d" % address_type)
+            await self.writer.drain()
+            raise ValueError("Unsupported address type %d" % address_type)
 
         # reply
         if cmd == 1:  # CONNECT
@@ -257,27 +320,40 @@ class AsyncSocks5Handler(AsyncProxyHandler):
             await self.handle_udp(address)
         else:
             self.send_reply(Socks5Status.ENOTSUP)
-            raise Exception("Command %d unsupported" % cmd)
+            await self.writer.drain()
+            raise ValueError("Command %d unsupported" % cmd)
 
     async def handle(self) -> None:
         try:
             await self._handle()
+        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+            pass
         except Exception as e:
             logger.error("%s: %s: %s", self.log_tag, type(e).__name__, e)
         finally:
-            if not self.writer.is_closing():
-                self.writer.close()
-                await self.writer.wait_closed()
+            await safe_close_writer(self.writer)
 
     async def read_addrport(self, address_type: int) -> SocketAddress | None:
         if address_type == Socks5AddressType.IPV4:
-            ip = await self.reader.readexactly(4)
+            ip = await asyncio.wait_for(
+                self.reader.readexactly(4), timeout=HANDSHAKE_TIMEOUT
+            )
             address = socket.inet_ntop(socket.AF_INET, ip)
         elif address_type == Socks5AddressType.DOMAIN:
-            domain_length = ord(await self.reader.readexactly(1))
-            address = (await self.reader.readexactly(domain_length)).decode()
+            domain_length = ord(
+                await asyncio.wait_for(
+                    self.reader.readexactly(1), timeout=HANDSHAKE_TIMEOUT
+                )
+            )
+            address = (
+                await asyncio.wait_for(
+                    self.reader.readexactly(domain_length), timeout=HANDSHAKE_TIMEOUT
+                )
+            ).decode("utf-8", "replace")
         elif address_type == Socks5AddressType.IPV6:
-            ip = await self.reader.readexactly(16)
+            ip = await asyncio.wait_for(
+                self.reader.readexactly(16), timeout=HANDSHAKE_TIMEOUT
+            )
             address = socket.inet_ntop(socket.AF_INET6, ip)
         else:
             return None
@@ -290,9 +366,14 @@ class AsyncSocks5Handler(AsyncProxyHandler):
             connection = await self.server.tcp_connect(address_type, address)
         except Exception as e:
             self.send_reply(Socks5Status.EHOSTUNREACH)
+            try:
+                await self.writer.drain()
+            except OSError:
+                pass
             raise e
 
         self.send_reply(Socks5Status.SUCCEEDED)
+        await self.writer.drain()
         await self.tcp_forward(connection)
 
     async def handle_udp(self, client_address: SocketAddress) -> None:
@@ -304,12 +385,18 @@ class AsyncSocks5Handler(AsyncProxyHandler):
             await udp_forwarder.start()
         except Exception as e:
             self.send_reply(Socks5Status.ERROR)
+            try:
+                await self.writer.drain()
+            except OSError:
+                pass
             raise e
 
+        assert udp_forwarder.client_conn is not None
         csock_port = udp_forwarder.client_conn.get_extra_info("sockname")[1]
 
-        self.send_reply(Socks5Status.SUCCEEDED, (csock_addr, csock_port))
         try:
+            self.send_reply(Socks5Status.SUCCEEDED, (csock_addr, csock_port))
+            await self.writer.drain()
             while True:
                 chunk = await self.reader.read(4096)
                 if not chunk:
@@ -325,6 +412,7 @@ if __name__ == "__main__":
 
     async def main() -> None:
         server = AsyncProxyServer(AsyncSocks5Handler, traffic_stats=stats)
+        await server.start()
         asyncio.create_task(server.run())
         await stats.render_forever()
 

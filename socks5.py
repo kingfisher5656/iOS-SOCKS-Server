@@ -1,106 +1,78 @@
 #!python3
-# Socks5/HTTP Proxy server for Pythonista by @nneonneo
-# Pretty statistics view and IPv6 support added by @philrosenthal
+# Socks5/HTTP Proxy server for a-Shell / a-Shell mini / Pythonista on iOS
+# Originally by @nneonneo; statistics & IPv6 by @philrosenthal;
+# Tailscale, a-Shell keepalive, auto-recovery & Web UI enhancements.
 
+import argparse
+import asyncio
 import ipaddress
+import json
 import logging
+import os
+import queue
+import signal
 import socket
+import sys
 import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Sequence
 
-from lib.socks5_server import AsyncSocks5Handler
+from lib import VERSION, ashell, awake, netinfo, state, updater, webui
 from lib.http_proxy_server import AsyncHTTPProxyHandler
 from lib.proxy_server import AsyncProxyServer
+from lib.socks5_server import AsyncSocks5Handler
 from lib.status import StatusMonitor
 
-logging.basicConfig(level=logging.ERROR)
-
-## Configuration
+## Configuration (defaults when no saved settings.json exists)
 """
 Typical modes of operation:
-- If you have a VPN turned on and want to send traffic via the VPN, set USE_PHONE_VPN = True, USE_SYSTEM_DNS = True.
-  Otherwise, set USE_PHONE_VPN = False and USE_SYSTEM_DNS = False.
-- If you are using tethering, connect all clients to the hotspot and set PROXY_HOST = "172.20.10.1".
-- If you are connecting this phone and clients to some other WiFi network, set PROXY_HOST to this phone's address
-  on that WiFi network and set USE_SYSTEM_DNS = False.
-- To reach your Tailscale network (tailnet) from tethered devices, turn Tailscale on in the phone and keep
-  OUTGOING_ROUTING = "auto" (or "system"). See the Tailscale section below and in the README.
+- Personal Hotspot (simplest, Tailscale works):
+  Just run `socks5` anytime — before OR after connecting your devices to Personal Hotspot.
+  OUTGOING_ROUTING = "auto" uses iOS system routing on Hotspot so Tailscale works too.
+- Shared Wi-Fi / ad-hoc Wi-Fi fake-tethering:
+  Connect phone and devices to the same Wi-Fi network. OUTGOING_ROUTING = "auto"
+  automatically switches to "pinned" mode and routes outgoing traffic & DNS over cellular
+  (or a full-tunnel phone VPN when USE_PHONE_VPN = True).
+- Settings changed in the built-in a-Shell Web UI are saved in
+  ~/Documents/.ios-socks/settings.json, so you never have to edit this file.
 """
 
-# IP over which the proxy will be available (default: iOS tethering IP; set to a WiFi IP address if this will be accessed over WiFi)
+# Fallback IP shown before Hotspot or Wi-Fi is detected
 PROXY_HOST = "172.20.10.1"
-# How outgoing connections choose a network:
-#   "auto"   - "pinned" when clients reach the proxy over the phone's WiFi address,
-#              "system" otherwise (for example over Personal Hotspot).
-#   "system" - let iOS route each connection, exactly as it does for other apps. Tailscale
-#              (tailnet devices, MagicDNS names, subnet routes, exit node) and other VPNs work;
-#              everything else takes the phone's normal path, which is cellular while
-#              Personal Hotspot is in use.
-#   "pinned" - bind every connection to one detected address: the cellular address, or a
-#              full-tunnel VPN's address if USE_PHONE_VPN is set. Use this when the phone and
-#              its clients share a WiFi network but traffic must still leave over cellular.
-#              Tailnet devices are not reachable in this mode.
+# How outgoing connections choose a network: "auto", "system", or "pinned"
 OUTGOING_ROUTING = "auto"
-# IP over which the proxy will attempt to connect to the Internet in "pinned" mode (will be autodetected from available networks)
-CONNECT_HOST_IPV4 = "0.0.0.0"
+# Optional explicit bind override for pinned mode (auto-detected when None)
+CONNECT_HOST_IPV4 = None
 CONNECT_HOST_IPV6 = None
-# Time out connections after being idle for this long (in seconds)
+# Time out connections after being idle in both directions for this many seconds
 IDLE_TIMEOUT = 1800
-# Host to listen on. "auto" listens only on the address clients use (the hotspot or WiFi
-# address shown at startup), or on all interfaces if neither is found. "0.0.0.0" listens on
-# all interfaces, which also exposes the proxy to your tailnet and to anyone on the same WiFi.
+# "auto" binds 0.0.0.0 with a strict local-subnet/hotspot peer allowlist (safe from
+# Tailscale & Internet peers, and works even if Hotspot starts AFTER this script).
+# "0.0.0.0" allows all peers; an explicit IP binds only that interface.
 LISTEN_HOST = "auto"
 # Port numbers to listen on
-SOCKS_PORT = 9876 # SOCKS5 server
-HTTP_PORT = 9877 # HTTP Proxy server
-WPAD_PORT = 8088 # WPAD proxy autodiscovery server
+SOCKS_PORT = 9876  # SOCKS5 server
+HTTP_PORT = 9877   # HTTP Proxy server
+WPAD_PORT = 8088   # WPAD proxy autodiscovery server
 
 USE_PHONE_VPN = True
-# VPNs tend to ship their own DNS resolvers; since iOS will send all traffic
-# via the VPN by default, we can trust the system DNS if using the phone VPN.
-USE_SYSTEM_DNS = USE_PHONE_VPN
-CUSTOM_RESOLVERS = []
+# "auto" uses system DNS in system/VPN mode, and cellular-bound dnspython in Wi-Fi->cellular pinned mode.
+USE_SYSTEM_DNS: str | bool = "auto"
+CUSTOM_RESOLVERS: list[str] = []
+
+# Background silent audio keepalive (keeps a-Shell / a-Shell mini alive behind other apps & lock screen)
+ENABLE_KEEPALIVE = True
 
 ## Tailscale
-# Names under these DNS suffixes are always resolved by the phone's own resolver, which is
-# where Tailscale's MagicDNS answers, even when USE_SYSTEM_DNS is False. The PAC file also
-# sends them to the proxy. Add any split-DNS domains you have configured in Tailscale.
+# Names under these DNS suffixes are always resolved by the phone's own resolver (MagicDNS)
 TAILNET_DNS_SUFFIXES = ["ts.net", "beta.tailscale.net"]
-# Treat bare names such as "nas" as MagicDNS short names: resolve them on the phone and
-# send them to the proxy from the PAC file.
+# Treat bare names such as "nas" as MagicDNS short names
 PLAIN_HOSTNAMES_VIA_PHONE = True
-# Tailscale subnet routes you want to reach from tethered devices, e.g. ["192.168.1.0/24"].
-# Only the PAC file needs these: it sends them to the proxy instead of DIRECT. (The phone
-# already routes them through Tailscale if subnet routes are enabled in the Tailscale app.)
-TAILNET_ROUTES = []
+# Tailscale subnet routes to send through the proxy in PAC, e.g. ["192.168.1.0/24"]
+TAILNET_ROUTES: list[str] = []
 
 ## End of configuration
-
-# Try to keep the screen from turning off (iOS)
-try:
-    import console
-    from objc_util import on_main_thread
-
-    on_main_thread(console.set_idle_timer_disabled)(True)
-except ImportError:
-    pass
-
-
-def is_globally_routable(ipv6_address):
-    non_routable_networks = [
-        "ff00::/8",  # Multicast address range
-        "fe80::/10",  # Link-local address range
-        "fc00::/7",  # Unique local address range
-        "::/8",  # Unspecified address range
-        "2001:db8::/32",  # Documentation address range
-        "2001::/32",  # Teredo address range
-        "2002::/16",  # 6to4 address range
-        "ff02::/16",  # Link-local multicast address range
-    ]
-    for network in non_routable_networks:
-        if ipaddress.ip_address(ipv6_address) in ipaddress.ip_network(network):
-            return False
-    return True
-
 
 DEFAULT_RESOLVERS = [
     "1.0.0.1",
@@ -111,280 +83,21 @@ DEFAULT_RESOLVERS = [
     "2001:4860:4860::8844",
 ]
 
-if USE_SYSTEM_DNS:
-    resolver = None
-else:
-    try:
-        # TODO: configurable DNS (or find a way to use the cell network's own DNS)
-        from dns import asyncresolver
 
-        resolver = asyncresolver.Resolver(configure=False)
-        resolver.nameservers += CUSTOM_RESOLVERS or DEFAULT_RESOLVERS
-    except ImportError:
-        # pip install dnspython
-        print("Warning: dnspython not available; falling back to system DNS")
-        resolver = None
-
-# Tailscale gives each device an IPv4 address in 100.64.0.0/10 and an IPv6 address
-# in fd7a:115c:a1e0::/48. Other VPNs (e.g. Cloudflare WARP) also use 100.64.0.0/10,
-# so only the IPv6 prefix identifies Tailscale's tunnel.
-TAILSCALE_IPV4 = ipaddress.ip_network("100.64.0.0/10")
-TAILSCALE_IPV6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
-
-
-def iface_in(iface, network):
-    """True if the interface entry holds an IP address inside `network`."""
-    if iface.addr.family not in (socket.AF_INET, socket.AF_INET6):
-        return False
-    try:
-        address = ipaddress.ip_address(iface.addr.address.split("%")[0])
-    except ValueError:
-        return False
-    return address in network
-
-
-if OUTGOING_ROUTING not in ("auto", "system", "pinned"):
-    raise SystemExit(
-        'OUTGOING_ROUTING must be "auto", "system" or "pinned", not %r'
-        % (OUTGOING_ROUTING,)
-    )
-
-initial_output = ""
-# "hotspot" or "wifi": how clients reach the proxy, if detected
-proxy_iface_kind = None
-
-try:
-    # We want the WiFi address so that clients know what IP to use.
-    # We want the non-WiFi (cellular?) address so that we can force network
-    #  traffic to go over that network. This allows the proxy to correctly
-    #  forward traffic to the cell network even when the WiFi network is
-    #  internet-enabled but limited (e.g. firewalled)
-
-    from collections import defaultdict
-
-    from lib import ifaddrs
-
-    routing_output = ""
-    tailscale_output = ""
-    ipv4_output = ""
-    ipv6_output = ""
-
-    interfaces = ifaddrs.get_interfaces()
-    iftypes = defaultdict(list)
-
-    # Tailscale's tunnel is the utun interface holding a Tailscale IPv6 address. It
-    # is kept apart from other VPNs: it only carries tailnet traffic (unless an exit
-    # node is selected), so pinning every connection to it would break the Internet.
-    tailscale_names = {
-        iface.name
-        for iface in interfaces
-        if iface.addr
-        and iface.name.startswith("utun")
-        and iface_in(iface, TAILSCALE_IPV6)
-    }
-
-    for iface in interfaces:
-        if not iface.addr:
-            continue
-        if iface.name.startswith("lo"):
-            continue
-        # XXX implement better classification of interfaces
-        if iface.name.startswith("en"):
-            iftypes["en"].append(iface)
-        elif iface.name.startswith("bridge"):
-            iftypes["bridge"].append(iface)
-        elif iface.name in tailscale_names:
-            iftypes["tailscale"].append(iface)
-        elif iface.name.startswith("utun"):
-            iftypes["vpn"].append(iface)
-        else:
-            iftypes["cell"].append(iface)
-
-    # A bridge or WiFi interface without an IPv4 address doesn't count
-    hotspot_iface = next(
-        (iface for iface in iftypes["bridge"] if iface.addr.family == socket.AF_INET),
-        None,
-    )
-    wifi_iface = next(
-        (iface for iface in iftypes["en"] if iface.addr.family == socket.AF_INET),
-        None,
-    )
-    if hotspot_iface:
-        initial_output = (
-            "Assuming proxy will be accessed over hotspot (%s) at %s\n"
-            % (hotspot_iface.name, hotspot_iface.addr.address)
-        )
-        PROXY_HOST = hotspot_iface.addr.address
-        proxy_iface_kind = "hotspot"
-    elif wifi_iface:
-        initial_output += (
-            "Assuming proxy will be accessed over WiFi (%s) at %s\n"
-            % (wifi_iface.name, wifi_iface.addr.address)
-        )
-        PROXY_HOST = wifi_iface.addr.address
-        proxy_iface_kind = "wifi"
-    else:
-        initial_output += (
-            "Warning: could not get WiFi address; assuming %s\n" % PROXY_HOST
-        )
-
-    if OUTGOING_ROUTING == "auto":
-        # Pinning is only needed to keep traffic off the phone's own WiFi
-        OUTGOING_ROUTING = "pinned" if proxy_iface_kind == "wifi" else "system"
-        routing_mode = "auto -> " + OUTGOING_ROUTING
-    else:
-        routing_mode = OUTGOING_ROUTING
-    if OUTGOING_ROUTING == "system":
-        routing_output = (
-            "Outgoing connections are routed by iOS, like any other app's "
-            "(OUTGOING_ROUTING: %s)\n" % routing_mode
-        )
-    else:
-        routing_output = (
-            "Outgoing connections are pinned to one interface "
-            "(OUTGOING_ROUTING: %s)\n" % routing_mode
-        )
-
-    # Show the tailnet IPv4 address if there is one, else the IPv6 one
-    tailscale_iface = next(
-        (iface for iface in iftypes["tailscale"] if iface_in(iface, TAILSCALE_IPV4)),
-        None,
-    ) or next(
-        (iface for iface in iftypes["tailscale"] if iface_in(iface, TAILSCALE_IPV6)),
-        None,
-    )
-    if tailscale_iface and OUTGOING_ROUTING == "system":
-        tailscale_output = (
-            "Tailscale is on (%s at %s): tailnet devices are reachable through the proxy\n"
-            % (tailscale_iface.name, tailscale_iface.addr.address)
-        )
-    elif tailscale_iface:
-        tailscale_output = (
-            "Tailscale is on (%s at %s), but tailnet devices are not reachable in pinned "
-            'mode; set OUTGOING_ROUTING = "system" to reach them\n'
-            % (tailscale_iface.name, tailscale_iface.addr.address)
-        )
-    elif OUTGOING_ROUTING == "system":
-        tailscale_output = (
-            "Tailscale not detected; if you turn it on, the proxy will use it "
-            "without a restart\n"
-        )
-
-    if OUTGOING_ROUTING == "pinned" and iftypes["vpn"] and USE_PHONE_VPN:
-        ipv4_output += "VPN use enabled (change with USE_PHONE_VPN)\n"
-        new_ifaces = []
-        new_ifaces.extend(iftypes["vpn"])
-        new_ifaces.extend(iftypes["cell"])
-        iftypes["cell"] = new_ifaces
-
-    if OUTGOING_ROUTING == "pinned" and iftypes["cell"]:
-        iface_ipv4 = next(
-            (iface for iface in iftypes["cell"] if iface.addr.family == socket.AF_INET),
-            None,
-        )
-        iface_ipv6 = None
-
-        is_vpn = iface_ipv4 and iface_ipv4.name.startswith("utun")
-
-        if iface_ipv4:
-            iface_ipv4.addr.address
-            ipv4_output += "Will connect to IPv4 servers over interface %s at %s\n" % (
-                iface_ipv4.name,
-                iface_ipv4.addr.address,
-            )
-            CONNECT_HOST_IPV4 = iface_ipv4.addr.address
-
-            # Create a list of all IPv6 addresse that are globally routable and match the IPv4 interface
-            iface_ipv6_list = [
-                iface
-                for iface in iftypes["cell"]
-                if iface.addr.family == socket.AF_INET6
-                and iface.addr.address
-                and (is_globally_routable(iface.addr.address) if not is_vpn else True)
-                and iface.name == iface_ipv4.name
-            ]
-
-            # Select the last IPv6 address to select the temporary address for reduced tracking
-            iface_ipv6 = iface_ipv6_list[-1] if iface_ipv6_list else None
-
-        if iface_ipv6 is None and not is_vpn:
-            # Create a list of all IPv6 addresses that are globally routable
-            iface_ipv6_list = [
-                iface
-                for iface in iftypes["cell"]
-                if iface.addr.family == socket.AF_INET6
-                and iface.addr.address
-                and is_globally_routable(iface.addr.address)
-            ]
-
-            # Select the last IPv6 address to select the temporary address for reduced tracking
-            iface_ipv6 = iface_ipv6_list[-1] if iface_ipv6_list else None
-
-        if iface_ipv6:
-            iface_ipv6.addr.address
-            ipv6_output += "Will connect to IPv6 servers over interface %s at %s\n" % (
-                iface_ipv6.name,
-                iface_ipv6.addr.address,
-            )
-            # Test IPv6 connectivity
-            try:
-                test_socket = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-                test_socket.settimeout(5)
-                test_socket.bind((iface_ipv6.addr.address, 0))
-                test_socket.connect(("2606:4700:4700::1111", 80))
-                test_socket.close()
-                CONNECT_HOST_IPV6 = iface_ipv6.addr.address
-            except Exception as e:
-                ipv6_output += (
-                    "Failed to connect to 2606:4700:4700::1111 over IPv6 due to: %s\n"
-                    % str(e)
-                )
-                CONNECT_HOST_IPV6 = None
-            finally:
-                test_socket.close()
-
-    initial_output += routing_output + tailscale_output + ipv4_output + ipv6_output
-except Exception as e:
-    logging.error("Address detection failed: %s: %s", type(e).__name__, e)
-    import traceback
-
-    traceback.print_exc()
-
-    interfaces = None
-
-if OUTGOING_ROUTING == "auto":
-    # Address detection failed: let iOS route connections
-    OUTGOING_ROUTING = "system"
-if OUTGOING_ROUTING == "system":
-    CONNECT_HOST_IPV4 = None
-    CONNECT_HOST_IPV6 = None
-
-if LISTEN_HOST == "auto":
-    if proxy_iface_kind:
-        LISTEN_HOST = PROXY_HOST
-    else:
-        LISTEN_HOST = "0.0.0.0"
-        initial_output += (
-            "Listening on all interfaces, because no hotspot or WiFi address was found\n"
-        )
-
-
-def parse_tailnet_routes(routes):
-    """IPv4 networks from TAILNET_ROUTES. IPv6 addresses already go to the proxy."""
-    networks = []
+def parse_tailnet_routes(routes: Sequence[str]) -> list[ipaddress.IPv4Network]:
+    """Parse IPv4 networks from TAILNET_ROUTES. IPv6 addresses already go to the proxy."""
+    networks: list[ipaddress.IPv4Network] = []
     for route in routes:
+        cleaned = route.strip()
+        if not cleaned:
+            continue
         try:
-            network = ipaddress.ip_network(route, strict=False)
+            network = ipaddress.ip_network(cleaned, strict=False)
         except ValueError as e:
-            raise SystemExit("Invalid TAILNET_ROUTES entry %r: %s" % (route, e))
+            raise ValueError("Invalid TAILNET_ROUTES entry %r: %s" % (route, e)) from e
         if network.version == 4:
             networks.append(network)
     return networks
-
-
-TAILNET_ROUTES = parse_tailnet_routes(TAILNET_ROUTES)
-
-print(initial_output)
 
 
 PAC_TEMPLATE = r"""
@@ -443,98 +156,944 @@ function FindProxyForURL(url, host)
 """
 
 
-def make_pac(phost, pport):
-    import json
+def make_pac(
+    phost: str,
+    pport: int,
+    *,
+    tailnet_dns_suffixes: Sequence[str] | None = None,
+    tailnet_routes: Sequence[ipaddress.IPv4Network] | None = None,
+    plain_hostnames_via_phone: bool | None = None,
+    mode: str = "socks",
+) -> str:
+    suffix_src = TAILNET_DNS_SUFFIXES if tailnet_dns_suffixes is None else tailnet_dns_suffixes
+    route_src = parse_tailnet_routes(TAILNET_ROUTES) if tailnet_routes is None else list(tailnet_routes)
+    plain = PLAIN_HOSTNAMES_VIA_PHONE if plain_hostnames_via_phone is None else plain_hostnames_via_phone
 
-    suffixes = [s.strip(".").lower() for s in TAILNET_DNS_SUFFIXES if s.strip(".")]
-    routes = [[str(net.network_address), str(net.netmask)] for net in TAILNET_ROUTES]
+    suffixes = [s.strip(".").lower() for s in suffix_src if s.strip(".")]
+    routes = [[str(net.network_address), str(net.netmask)] for net in route_src]
+    if mode == "http":
+        proxy_value = "PROXY %s:%d" % (phost, pport)
+    else:
+        proxy_value = "SOCKS5 %s:%d; SOCKS %s:%d" % (phost, pport, phost, pport)
     return PAC_TEMPLATE.lstrip() % {
-        "proxy": json.dumps("SOCKS5 %s:%d; SOCKS %s:%d" % (phost, pport, phost, pport)),
+        "proxy": json.dumps(proxy_value),
         "suffixes": json.dumps(suffixes),
         "routes": json.dumps(routes),
-        "plain": "true" if PLAIN_HOSTNAMES_VIA_PHONE else "false",
+        "plain": "true" if plain else "false",
     }
 
 
-def create_wpad_server(hhost, hport, phost, pport):
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-
-    pac = make_pac(phost, pport).encode()
-
-    class HTTPHandler(BaseHTTPRequestHandler):
-        def do_HEAD(s):
-            s.send_response(200)
-            s.send_header("Content-type", "application/x-ns-proxy-autoconfig")
-            s.end_headers()
-
-        def do_GET(s):
-            s.send_response(200)
-            s.send_header("Content-type", "application/x-ns-proxy-autoconfig")
-            s.end_headers()
-            s.wfile.write(pac)
-
-    HTTPServer.allow_reuse_address = True
-    server = HTTPServer((hhost, hport), HTTPHandler)
-    return server
-
-
-def run_wpad_server(server):
+def _host_header_ip(host_header: str) -> str | None:
+    """Extract a valid IPv4/IPv6 literal from an HTTP Host header, else None."""
+    if not host_header:
+        return None
+    h = host_header.strip()
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return None
+        candidate = h[1:end]
+    else:
+        candidate = h.rsplit(":", 1)[0] if h.count(":") == 1 else h
     try:
-        server.serve_forever()
+        ip = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    if ip.is_unspecified:
+        return None
+    return str(ip)
+
+
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if not isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout)):
+            logging.getLogger("wpad").debug("WPAD error: %s", exc)
+
+
+class WpadServer:
+    """Multi-threaded WPAD/PAC server with dynamic host selection and peer filtering."""
+
+    def __init__(
+        self,
+        bind_host: str,
+        port: int,
+        get_pac_params: Callable[[], dict[str, Any]],
+        peer_filter: Callable[[str], bool] | None = None,
+    ) -> None:
+        self.bind_host = bind_host
+        self.port = port
+        self.get_pac_params = get_pac_params
+        self.peer_filter = peer_filter
+        self._server: _QuietThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def _make_handler(self):
+        wpad = self
+
+        class HTTPHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+            timeout = 15
+
+            def log_message(self, fmt, *args):
+                logging.getLogger("wpad").info("%s - " + fmt, self.address_string(), *args)
+
+            def _check_peer(self) -> bool:
+                if wpad.peer_filter is None:
+                    return True
+                peer_ip = self.client_address[0] if self.client_address else ""
+                if not peer_ip or not wpad.peer_filter(peer_ip):
+                    try:
+                        self.send_response(403)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    except OSError:
+                        pass
+                    return False
+                return True
+
+            def _build_pac(self) -> bytes:
+                params = wpad.get_pac_params()
+                req_ip = _host_header_ip(self.headers.get("Host") or "")
+                phost = req_ip or params["proxy_host"]
+                path_only = self.path.split("?", 1)[0].lower()
+                if path_only in ("/http.pac", "/proxy.pac"):
+                    text = make_pac(
+                        phost,
+                        params["http_port"],
+                        tailnet_dns_suffixes=params["tailnet_dns_suffixes"],
+                        tailnet_routes=params["tailnet_routes"],
+                        plain_hostnames_via_phone=params["plain_hostnames_via_phone"],
+                        mode="http",
+                    )
+                else:
+                    text = make_pac(
+                        phost,
+                        params["socks_port"],
+                        tailnet_dns_suffixes=params["tailnet_dns_suffixes"],
+                        tailnet_routes=params["tailnet_routes"],
+                        plain_hostnames_via_phone=params["plain_hostnames_via_phone"],
+                        mode="socks",
+                    )
+                return text.encode("utf-8")
+
+            def do_HEAD(self):
+                if not self._check_peer():
+                    return
+                pac = self._build_pac()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ns-proxy-autoconfig")
+                    self.send_header("Content-Length", str(len(pac)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                except OSError:
+                    pass
+
+            def do_GET(self):
+                if not self._check_peer():
+                    return
+                pac = self._build_pac()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ns-proxy-autoconfig")
+                    self.send_header("Content-Length", str(len(pac)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(pac)
+                except OSError:
+                    pass
+
+        return HTTPHandler
+
+    def start(self) -> None:
+        with self._lock:
+            srv = _QuietThreadingHTTPServer((self.bind_host, self.port), self._make_handler())
+            self._server = srv
+            self._thread = threading.Thread(
+                target=srv.serve_forever,
+                kwargs={"poll_interval": 0.5},
+                daemon=True,
+                name="wpad",
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            srv = self._server
+            self._server = None
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+
+    def restart(self) -> None:
+        self.stop()
+        self.start()
+
+
+def _probe_tcp_port(host: str, port: int, timeout: float = 1.0) -> bool:
+    """Quick loopback/local TCP connect check to verify iOS hasn't reclaimed a listener."""
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
+    try:
+        with socket.create_connection((probe_host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _module_default_settings() -> dict[str, Any]:
+    """Build baseline settings from top-level constants in socks5.py."""
+    return state.normalize_settings(
+        {
+            "outgoing_routing": OUTGOING_ROUTING,
+            "use_phone_vpn": USE_PHONE_VPN,
+            "use_system_dns": USE_SYSTEM_DNS,
+            "keepalive": ENABLE_KEEPALIVE,
+            "keep_screen_on": False,
+            "listen_host": LISTEN_HOST,
+            "socks_port": SOCKS_PORT,
+            "http_port": HTTP_PORT,
+            "wpad_port": WPAD_PORT,
+            "idle_timeout": IDLE_TIMEOUT,
+            "tailnet_dns_suffixes": list(TAILNET_DNS_SUFFIXES),
+            "plain_hostnames_via_phone": PLAIN_HOSTNAMES_VIA_PHONE,
+            "tailnet_routes": list(TAILNET_ROUTES),
+            "custom_resolvers": list(CUSTOM_RESOLVERS),
+        }
+    )
+
+
+def _load_effective_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """Merge module defaults -> saved settings.json (if present) -> CLI flags."""
+    cfg = _module_default_settings()
+    if os.path.isfile(state.path("settings.json")):
+        cfg = state.load_settings()
+
+    if args.routing:
+        cfg["outgoing_routing"] = args.routing
+    if args.listen:
+        cfg["listen_host"] = args.listen
+    if args.allow_all:
+        cfg["listen_host"] = "0.0.0.0"
+    if args.socks_port is not None:
+        cfg["socks_port"] = args.socks_port
+    if args.http_port is not None:
+        cfg["http_port"] = args.http_port
+    if args.wpad_port is not None:
+        cfg["wpad_port"] = args.wpad_port
+    if args.no_keepalive:
+        cfg["keepalive"] = False
+    if args.keep_screen_on:
+        cfg["keep_screen_on"] = True
+    return state.normalize_settings(cfg)
+
+
+class ProxyApp:
+    """Coordinates SOCKS5, HTTP, WPAD, KeepAlive, Web UI, and auto-recovery."""
+
+    def __init__(self, settings: dict[str, Any], *, use_ui: bool = True) -> None:
+        self.settings = dict(settings)
+        self.use_ui = use_ui
+        self.keepalive = awake.KeepAlive()
+        self.stats = StatusMonitor(self.render_banner, interval=1.0)
+        self.net_state = netinfo.NetworkState(proxy_host=PROXY_HOST)
+        self._ipv6_cache: dict[str, tuple[bool, str | None]] = {}
+        self._ipv6_failed_at: dict[str, float] = {}
+        self._tailnet_networks = parse_tailnet_routes(self.settings["tailnet_routes"])
+        self._lock = threading.Lock()
+        self._recoveries = 0
+        self._dns_warned = False
+
+        self.listen_bind = "0.0.0.0" if self.settings["listen_host"] == "auto" else self.settings["listen_host"]
+        self._peer_filter = self._check_peer if self.settings["listen_host"] == "auto" else None
+
+        self.socks_server = AsyncProxyServer(
+            AsyncSocks5Handler,
+            listen_hosts=self.listen_bind,
+            listen_port=self.settings["socks_port"],
+            traffic_stats=self.stats,
+            idle_timeout=self.settings["idle_timeout"],
+            peer_filter=self._peer_filter,
+        )
+        self.http_server = AsyncProxyServer(
+            AsyncHTTPProxyHandler,
+            listen_hosts=self.listen_bind,
+            listen_port=self.settings["http_port"],
+            traffic_stats=self.stats,
+            idle_timeout=self.settings["idle_timeout"],
+            peer_filter=self._peer_filter,
+        )
+        self.wpad_server = WpadServer(
+            self.listen_bind,
+            self.settings["wpad_port"],
+            self._pac_params,
+            peer_filter=self._peer_filter,
+        )
+
+        saved_run = state.load_running()
+        ui_port = webui.pick_port(saved_run[0] if saved_run else None)
+        ui_key = saved_run[1] if saved_run else os.urandom(16).hex()
+        self.webui = webui.WebUI(ui_port, ui_key, self.api_state, self.handle_action)
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event: asyncio.Event | None = None
+
+    def _check_peer(self, peer_ip: str) -> bool:
+        with self._lock:
+            ns = self.net_state
+            lh = self.settings["listen_host"]
+        return ns.peer_allowed(peer_ip, lh)
+
+    def _pac_params(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "proxy_host": self.net_state.proxy_host,
+                "socks_port": self.settings["socks_port"],
+                "http_port": self.settings["http_port"],
+                "tailnet_dns_suffixes": list(self.settings["tailnet_dns_suffixes"]),
+                "tailnet_routes": list(self._tailnet_networks),
+                "plain_hostnames_via_phone": self.settings["plain_hostnames_via_phone"],
+            }
+
+    def _build_resolver_servers(self, use_system_dns: bool) -> list[str] | None:
+        if use_system_dns:
+            return None
+        try:
+            import dns.asyncresolver  # noqa: F401
+        except ImportError:
+            if not self._dns_warned:
+                self._dns_warned = True
+                logging.getLogger("socks5").warning("dnspython unavailable; using system DNS")
+            return None
+        return self.settings["custom_resolvers"] or list(DEFAULT_RESOLVERS)
+
+    def refresh_network(self) -> tuple[netinfo.NetworkState, str | None]:
+        """Re-detect interfaces and push updated routing/DNS to active proxy servers.
+
+        Returns (new_state, unprobed_ipv6_candidate).
+        """
+        with self._lock:
+            cfg_routing = self.settings["outgoing_routing"]
+            use_vpn = self.settings["use_phone_vpn"]
+            cfg_dns = self.settings["use_system_dns"]
+            suffixes = list(self.settings["tailnet_dns_suffixes"])
+            plain = self.settings["plain_hostnames_via_phone"]
+
+        # Expire negative IPv6 probe results after 60s so transient cellular hiccups self-heal.
+        now_mono = time.monotonic()
+        for addr6, failed_ts in list(self._ipv6_failed_at.items()):
+            if now_mono - failed_ts >= 60.0:
+                self._ipv6_failed_at.pop(addr6, None)
+                self._ipv6_cache.pop(addr6, None)
+
+        ns = netinfo.detect_network(
+            configured_routing=cfg_routing,
+            use_phone_vpn=use_vpn,
+            configured_use_system_dns=cfg_dns,
+            fallback_proxy_host=PROXY_HOST,
+            ipv6_probe_cache=self._ipv6_cache,
+        )
+
+        # Honor explicit top-level CONNECT_HOST overrides if user edited socks5.py
+        if ns.outgoing_routing == "pinned":
+            if CONNECT_HOST_IPV4:
+                ns.connect_host_ipv4 = CONNECT_HOST_IPV4
+            if CONNECT_HOST_IPV6:
+                ns.connect_host_ipv6 = CONNECT_HOST_IPV6
+
+        resolver_servers = self._build_resolver_servers(ns.use_system_dns)
+        is_pinned = ns.outgoing_routing == "pinned"
+        c4 = ns.connect_host_ipv4 if is_pinned else None
+        c6 = ns.connect_host_ipv6 if is_pinned else None
+
+        with self._lock:
+            prev = self.net_state
+            self.net_state = ns
+
+        routing_changed = (
+            prev.outgoing_routing != ns.outgoing_routing
+            or prev.connect_host_ipv4 != c4
+            or prev.connect_host_ipv6 != c6
+            or prev.use_system_dns != ns.use_system_dns
+        )
+        if (
+            routing_changed
+            or self.socks_server.pinned_mode != is_pinned
+            or self.socks_server.connect_host_ipv4 != c4
+            or self.socks_server.connect_host_ipv6 != c6
+        ):
+            for srv in (self.socks_server, self.http_server):
+                srv.configure_routing(
+                    connect_host_ipv4=c4,
+                    connect_host_ipv6=c6,
+                    resolver=resolver_servers,
+                    system_dns_suffixes=suffixes,
+                    plain_hostnames_via_system_dns=plain,
+                    pinned_mode=is_pinned,
+                )
+
+        unprobed = None
+        if ns.candidate_ipv6 and ns.candidate_ipv6 not in self._ipv6_cache:
+            unprobed = ns.candidate_ipv6
+        return ns, unprobed
+
+    def urls(self) -> dict[str, str]:
+        with self._lock:
+            host = self.net_state.proxy_host
+            sp = self.settings["socks_port"]
+            hp = self.settings["http_port"]
+            wp = self.settings["wpad_port"]
+        return {
+            "pac": "http://%s:%d/wpad.dat" % (host, wp),
+            "http_pac": "http://%s:%d/http.pac" % (host, wp),
+            "socks": "%s:%d" % (host, sp),
+            "http": "%s:%d" % (host, hp),
+            "dashboard": self.webui.url(),
+        }
+
+    def render_banner(self) -> str:
+        with self._lock:
+            ns = self.net_state
+            rec = self._recoveries
+        ka = self.keepalive.status()
+        u = self.urls()
+        lines = [
+            "iOS-SOCKS-Server v%s (%s)" % (VERSION, ashell.app_name()),
+        ]
+        if ka["active"]:
+            lines.append("Background keepalive: ACTIVE (silent audio)")
+        elif ka["enabled"]:
+            lines.append("Background keepalive: unavailable (%s)" % (ka["error"] or "non-iOS"))
+        else:
+            lines.append("Background keepalive: OFF")
+        lines.extend(ns.summary_lines())
+        if self.settings["listen_host"] == "auto":
+            lines.append("Access control: local hotspot / LAN clients only (Tailscale blocked)")
+        else:
+            lines.append("Listening on: %s" % self.listen_bind)
+        if rec:
+            lines.append("Socket recoveries: %d" % rec)
+        lines.append("")
+        lines.append("PAC URL:            %s" % u["pac"])
+        lines.append("SOCKS Address:      %s" % u["socks"])
+        lines.append("HTTP Proxy Address: %s" % u["http"])
+        return "\n".join(lines) + "\n"
+
+    def api_state(self) -> dict[str, Any]:
+        with self._lock:
+            ns = self.net_state
+            cfg = dict(self.settings)
+            rec = self._recoveries
+        return {
+            "version": VERSION,
+            "app_name": ashell.app_name(),
+            "keepalive": self.keepalive.status(),
+            "network": {
+                "proxy_host": ns.proxy_host,
+                "kind": ns.proxy_iface_kind,
+                "iface": ns.proxy_iface_name,
+                "outgoing_routing": ns.outgoing_routing,
+                "routing_label": ns.routing_label,
+                "use_system_dns": ns.use_system_dns,
+                "tailscale_iface": ns.tailscale_iface,
+                "tailscale_addr": ns.tailscale_addr,
+                "connect_host_ipv4": ns.connect_host_ipv4,
+                "connect_host_ipv6": ns.connect_host_ipv6,
+                "recoveries": rec,
+            },
+            "urls": self.urls(),
+            "stats": self.stats.snapshot(),
+            "settings": cfg,
+        }
+
+    def request_stop(self) -> None:
+        loop = self._loop
+        ev = self._stop_event
+        if loop is not None and ev is not None:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    # Keys that can be mutated live from the dashboard without clobbering active CLI/bind overrides.
+    _LIVE_MUTABLE_KEYS = {
+        "keepalive",
+        "outgoing_routing",
+        "use_phone_vpn",
+        "use_system_dns",
+        "plain_hostnames_via_phone",
+        "tailnet_routes",
+        "tailnet_dns_suffixes",
+        "custom_resolvers",
+    }
+
+    def apply_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        filtered = {k: v for k, v in patch.items() if k in self._LIVE_MUTABLE_KEYS}
+        if not filtered:
+            return {"ok": False, "message": "No editable settings provided"}
+        if "tailnet_routes" in filtered:
+            if not isinstance(filtered["tailnet_routes"], list):
+                return {"ok": False, "message": "tailnet_routes must be a list"}
+            try:
+                parsed = parse_tailnet_routes(filtered["tailnet_routes"])
+            except ValueError as e:
+                return {"ok": False, "message": str(e)}
+        else:
+            parsed = None
+
+        saved = state.save_settings(filtered)
+        with self._lock:
+            merged = dict(self.settings)
+            for k in filtered:
+                if k in saved:
+                    merged[k] = saved[k]
+            self.settings = merged
+            if parsed is not None:
+                self._tailnet_networks = parsed
+            current = dict(self.settings)
+
+        # Apply keepalive toggle live
+        if "keepalive" in filtered:
+            if current["keepalive"]:
+                self.keepalive.start()
+            else:
+                self.keepalive.stop()
+
+        # Re-apply routing/DNS/suffixes immediately
+        suffixes = list(current["tailnet_dns_suffixes"])
+        plain = current["plain_hostnames_via_phone"]
+        ns, _ = self.refresh_network()
+        resolver_servers = self._build_resolver_servers(ns.use_system_dns)
+        is_pinned = ns.outgoing_routing == "pinned"
+        c4 = ns.connect_host_ipv4 if is_pinned else None
+        c6 = ns.connect_host_ipv6 if is_pinned else None
+        for srv in (self.socks_server, self.http_server):
+            srv.configure_routing(
+                connect_host_ipv4=c4,
+                connect_host_ipv6=c6,
+                resolver=resolver_servers,
+                system_dns_suffixes=suffixes,
+                plain_hostnames_via_system_dns=plain,
+                pinned_mode=is_pinned,
+            )
+        return {"ok": True, "message": "Settings updated"}
+
+    def handle_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        act = payload.get("action")
+        if act == "copy":
+            text = str(payload.get("text") or "")
+            return {"ok": ashell.copy(text)}
+        if act == "settings":
+            patch = payload.get("settings")
+            if not isinstance(patch, dict):
+                return {"ok": False, "message": "Invalid settings"}
+            return self.apply_settings(patch)
+        if act == "add_home":
+            url = self.webui.create_profile_url()
+            opened = ashell.open_url(url)
+            return {"ok": True, "opened": opened, "url": url}
+        if act == "check_update":
+            try:
+                newer = updater.newer_available()
+                if newer:
+                    return {"ok": True, "newer": newer}
+                return {"ok": True, "newer": None, "message": "Already up to date (v%s)" % VERSION}
+            except Exception as e:
+                return {"ok": False, "message": str(e)}
+        if act == "update":
+            try:
+                ver = updater.download_and_replace()
+                if ver is None:
+                    return {"ok": True, "message": "Already up to date (v%s)" % VERSION}
+                return {"ok": True, "message": "Updated to v%s — restart socks5 to apply." % ver}
+            except Exception as e:
+                return {"ok": False, "message": str(e)}
+        if act == "quit":
+            self.request_stop()
+            return {"ok": True, "message": "Stopping proxy"}
+        return {"ok": False, "message": "Unknown action"}
+
+    async def _watchdog_loop(self, stop_event: asyncio.Event) -> None:
+        """Monitors network changes and recovers listeners if iOS suspends a-Shell."""
+        last_wall = time.time()
+        last_probe = time.monotonic()
+        misses = {"socks": 0, "http": 0, "wpad": 0, "ui": 0}
+
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+                return
+            except asyncio.TimeoutError:
+                pass
+
+            now_wall = time.time()
+            suspended = (now_wall - last_wall) > 4.0
+            last_wall = now_wall
+            if suspended:
+                logging.getLogger("socks5").info(
+                    "Detected iOS suspension (%.0fs); verifying listeners", now_wall - (last_wall - 2.0)
+                )
+
+            # Refresh interfaces & async IPv6 reachability probe
+            _, unprobed_v6 = self.refresh_network()
+            if unprobed_v6:
+                ok, err = await netinfo.probe_ipv6_connectivity(unprobed_v6, timeout=2.0)
+                self._ipv6_cache[unprobed_v6] = (ok, err)
+                if not ok:
+                    self._ipv6_failed_at[unprobed_v6] = time.monotonic()
+                else:
+                    self._ipv6_failed_at.pop(unprobed_v6, None)
+                self.refresh_network()
+
+            # Probe listeners immediately after suspension, otherwise every 6 seconds
+            now_mono = time.monotonic()
+            if not suspended and (now_mono - last_probe) < 6.0:
+                continue
+            last_probe = now_mono
+            threshold = 1 if suspended else 2
+
+            checks = [
+                ("socks", self.settings["socks_port"], self.socks_server.restart),
+                ("http", self.settings["http_port"], self.http_server.restart),
+            ]
+            for name, port, restart_coro in checks:
+                ok = await asyncio.to_thread(_probe_tcp_port, self.listen_bind, port, 1.0)
+                if ok:
+                    misses[name] = 0
+                else:
+                    misses[name] += 1
+                    if misses[name] >= threshold:
+                        try:
+                            await restart_coro()
+                            misses[name] = 0
+                            with self._lock:
+                                self._recoveries += 1
+                            logging.getLogger("socks5").info("Recovered %s listener on port %d", name, port)
+                        except OSError as e:
+                            logging.getLogger("socks5").error("Failed to recover %s listener: %s", name, e)
+
+            wpad_ok = await asyncio.to_thread(_probe_tcp_port, self.listen_bind, self.settings["wpad_port"], 1.0)
+            if wpad_ok:
+                misses["wpad"] = 0
+            else:
+                misses["wpad"] += 1
+                if misses["wpad"] >= threshold:
+                    try:
+                        await asyncio.to_thread(self.wpad_server.restart)
+                        misses["wpad"] = 0
+                        with self._lock:
+                            self._recoveries += 1
+                        logging.getLogger("socks5").info("Recovered WPAD listener")
+                    except OSError as e:
+                        logging.getLogger("socks5").error("Failed to recover WPAD listener: %s", e)
+
+            ui_ok = await asyncio.to_thread(self.webui.answers, 1.0)
+            if ui_ok:
+                misses["ui"] = 0
+            else:
+                misses["ui"] += 1
+                if misses["ui"] >= threshold:
+                    try:
+                        await asyncio.to_thread(self.webui.restart)
+                        misses["ui"] = 0
+                    except OSError:
+                        pass
+
+    async def _stdin_command_loop(self, stop_event: asyncio.Event) -> None:
+        """Interactive terminal commands while Web UI runs in a-Shell."""
+        lines_q: queue.Queue[str | None] = queue.Queue()
+
+        def _reader() -> None:
+            while not stop_event.is_set():
+                try:
+                    line = sys.stdin.readline()
+                except (OSError, ValueError):
+                    lines_q.put(None)
+                    return
+                if not line:
+                    lines_q.put(None)
+                    return
+                lines_q.put(line)
+
+        threading.Thread(target=_reader, daemon=True, name="stdin").start()
+        while not stop_event.is_set():
+            try:
+                item = lines_q.get_nowait()
+            except queue.Empty:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=0.25)
+                    return
+                except asyncio.TimeoutError:
+                    continue
+            if item is None:
+                # EOF (e.g. non-interactive Shortcut launch): keep running until stopped via UI or signal.
+                await stop_event.wait()
+                return
+            word = item.strip().lower()
+            if not word:
+                # Ignore blank lines (Shortcuts' Execute Command can emit one).
+                continue
+            if word in ("q", "quit", "exit", "stop"):
+                stop_event.set()
+                return
+            if word == "ui":
+                if not ashell.show_page(self.webui.url()):
+                    print("Dashboard URL:", self.webui.url(), flush=True)
+            elif word == "status":
+                print(self.render_banner(), flush=True)
+            elif word == "copy":
+                pac = self.urls()["pac"]
+                if ashell.copy(pac):
+                    print("Copied PAC URL:", pac, flush=True)
+                else:
+                    print("PAC URL:", pac, flush=True)
+            else:
+                print("Commands: ui, status, copy, quit", flush=True)
+
+    async def run(self) -> int:
+        self._loop = asyncio.get_running_loop()
+        stop_event = asyncio.Event()
+        self._stop_event = stop_event
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                self._loop.add_signal_handler(sig, stop_event.set)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+
+        # Initial network detection & optional async IPv6 probe
+        _, unprobed_v6 = self.refresh_network()
+        if unprobed_v6:
+            ok, err = await netinfo.probe_ipv6_connectivity(unprobed_v6, timeout=2.0)
+            self._ipv6_cache[unprobed_v6] = (ok, err)
+            if not ok:
+                self._ipv6_failed_at[unprobed_v6] = time.monotonic()
+            else:
+                self._ipv6_failed_at.pop(unprobed_v6, None)
+            self.refresh_network()
+
+        # Bind all servers upfront so port errors fail fast with a clear message.
+        try:
+            await self.socks_server.start()
+        except OSError as e:
+            print(
+                "Error: could not bind SOCKS5 port %d on %s: %s\n"
+                "Tip: another proxy may be running (try `socks5 stop` or `--socks-port`)."
+                % (self.settings["socks_port"], self.listen_bind, e),
+                file=sys.stderr,
+            )
+            return 1
+
+        try:
+            await self.http_server.start()
+        except OSError as e:
+            await self.socks_server.stop()
+            print(
+                "Error: could not bind HTTP proxy port %d on %s: %s"
+                % (self.settings["http_port"], self.listen_bind, e),
+                file=sys.stderr,
+            )
+            return 1
+
+        try:
+            self.wpad_server.start()
+        except OSError as e:
+            await self.socks_server.stop()
+            await self.http_server.stop()
+            print(
+                "Error: could not bind WPAD port %d on %s: %s"
+                % (self.settings["wpad_port"], self.listen_bind, e),
+                file=sys.stderr,
+            )
+            return 1
+
+        try:
+            self.webui.start()
+            state.save_running(self.webui.port, self.webui.key)
+        except OSError as e:
+            logging.getLogger("webui").warning("Dashboard could not start: %s", e)
+
+        # Start background keepalive (and Pythonista/opt-in screen awake)
+        if self.settings["keepalive"]:
+            self.keepalive.start()
+        if self.settings["keep_screen_on"] or (
+            ashell.is_pythonista() and not self.keepalive.status()["active"]
+        ):
+            awake.set_screen_idle_disabled(True)
+
+        root_logger = logging.getLogger()
+        root_logger.addHandler(self.stats)
+
+        watchdog_task = asyncio.create_task(self._watchdog_loop(stop_event))
+        ui_opened = False
+        if self.use_ui and ashell.is_ashell():
+            ui_opened = ashell.show_page(self.webui.url())
+
+        try:
+            if ui_opened:
+                print(self.render_banner(), flush=True)
+                print("Dashboard opened in a-Shell browser.", flush=True)
+                print("Type `ui` to reopen, `status`, `copy`, or `quit` to stop.", flush=True)
+                await self._stdin_command_loop(stop_event)
+            else:
+                await self.stats.render_forever(stop_event=stop_event)
+        finally:
+            watchdog_task.cancel()
+            try:
+                await watchdog_task
+            except asyncio.CancelledError:
+                pass
+            root_logger.removeHandler(self.stats)
+            self.keepalive.stop()
+            awake.set_screen_idle_disabled(False)
+            await self.socks_server.stop()
+            await self.http_server.stop()
+            self.wpad_server.stop()
+            self.webui.stop()
+            state.clear_running()
+        return 0
+
+
+def _check_existing_instance() -> tuple[int, str, dict[str, Any]] | None:
+    saved = state.load_running()
+    if not saved:
+        return None
+    port, key = saved
+    ping = webui.ask_running(port, key, "api/ping", timeout=1.2)
+    if ping and ping.get("ok"):
+        return port, key, ping
+    return None
+
+
+def _cmd_status() -> int:
+    running = _check_existing_instance()
+    if not running:
+        print("SOCKS5 proxy is not running.")
+        return 1
+    port, key, _ = running
+    st = webui.ask_running(port, key, "api/state", timeout=2.0)
+    if not st:
+        print("SOCKS5 proxy is running on control port %d." % port)
+        return 0
+    ka = "active" if st["keepalive"]["active"] else ("off" if not st["keepalive"]["enabled"] else "unavailable")
+    print("iOS-SOCKS-Server v%s — Running (%ds)" % (st["version"], st["stats"]["uptime_seconds"]))
+    print("Keepalive:  %s" % ka)
+    print("Network:    %s (%s)" % (st["network"]["kind"] or "waiting", st["network"]["proxy_host"]))
+    print("PAC URL:    %s" % st["urls"]["pac"])
+    print("SOCKS5:     %s" % st["urls"]["socks"])
+    print("HTTP Proxy: %s" % st["urls"]["http"])
+    print("Traffic:    In %.2f Mbps | Out %.2f Mbps | Conns %d" % (
+        st["stats"]["in_mbps"], st["stats"]["out_mbps"], st["stats"]["connections"]
+    ))
+    return 0
+
+
+def _cmd_stop() -> int:
+    running = _check_existing_instance()
+    if not running:
+        print("SOCKS5 proxy is not running.")
+        return 0
+    port, key, _ = running
+    webui.ask_running(port, key, "api/action", {"action": "quit"}, timeout=2.0)
+    for _ in range(15):
+        time.sleep(0.2)
+        if not webui.ask_running(port, key, "api/ping", timeout=0.5):
+            print("SOCKS5 proxy stopped.")
+            return 0
+    print("Stop signal sent to SOCKS5 proxy.")
+    return 0
+
+
+def _cmd_update(force: bool = False) -> int:
+    try:
+        ver = updater.download_and_replace(lambda msg: print(msg, flush=True), force=force)
+    except RuntimeError as e:
+        print("Update failed: %s" % e, file=sys.stderr)
+        return 1
+    if ver is None:
+        print("iOS-SOCKS-Server v%s is already up to date." % VERSION)
+    else:
+        print("Updated to v%s. Run `socks5` to start the new version." % ver)
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="socks5",
+        description="iOS-SOCKS-Server: SOCKS5/HTTP/WPAD tethering proxy for a-Shell & Pythonista.",
+    )
+    p.add_argument(
+        "command",
+        nargs="?",
+        choices=("start", "status", "stop", "update"),
+        default="start",
+        help="Subcommand (default: start)",
+    )
+    p.add_argument("-V", "--version", action="store_true", help="Print version and exit")
+    p.add_argument("--cli", "--no-ui", dest="no_ui", action="store_true", help="Run terminal dashboard without opening a-Shell browser")
+    p.add_argument("--no-keepalive", action="store_true", help="Disable silent audio background keepalive")
+    p.add_argument("--keep-screen-on", action="store_true", help="Disable screen auto-lock where supported")
+    p.add_argument("--routing", choices=("auto", "system", "pinned"), help="Override outgoing routing mode")
+    p.add_argument("--listen", help='Listen host ("auto", "0.0.0.0", or IP)')
+    p.add_argument("--allow-all", action="store_true", help="Allow connections from all interfaces (disables local peer allowlist)")
+    p.add_argument("--socks-port", type=int, help="SOCKS5 port (default 9876)")
+    p.add_argument("--http-port", type=int, help="HTTP proxy port (default 9877)")
+    p.add_argument("--wpad-port", type=int, help="WPAD PAC server port (default 8088)")
+    p.add_argument("--force", action="store_true", help="With `update`, reinstall even if version matches")
+    p.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ashell.leave_group_folder()
+    ashell.raise_nofile_limit()
+
+    parser = build_arg_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.version:
+        print("iOS-SOCKS-Server %s" % VERSION)
+        return 0
+
+    logging.basicConfig(level=logging.INFO if args.verbose else logging.ERROR)
+
+    if args.command == "status":
+        return _cmd_status()
+    if args.command == "stop":
+        return _cmd_stop()
+    if args.command == "update":
+        return _cmd_update(force=args.force)
+
+    # Single-instance guard: if already running, reopen UI or show status cleanly.
+    running = _check_existing_instance()
+    if running:
+        port, key, _ = running
+        url = "http://127.0.0.1:%d/%s/" % (port, key)
+        print("SOCKS5 proxy is already running.")
+        if not args.no_ui and ashell.is_ashell():
+            ashell.show_page(url)
+        else:
+            _cmd_status()
+        return 0
+
+    settings = _load_effective_settings(args)
+    app = ProxyApp(settings, use_ui=not args.no_ui)
+    try:
+        return asyncio.run(app.run())
     except KeyboardInterrupt:
-        pass
+        print("Shutting down.")
+        return 0
 
 
 if __name__ == "__main__":
-    import asyncio
-
-    wpad_server = create_wpad_server(LISTEN_HOST, WPAD_PORT, PROXY_HOST, SOCKS_PORT)
-
-    initial_output += "PAC URL: http://{}:{}/wpad.dat\n".format(PROXY_HOST, WPAD_PORT)
-    initial_output += "SOCKS Address: {}:{}\n".format(
-        PROXY_HOST or LISTEN_HOST, SOCKS_PORT
-    )
-    initial_output += "HTTP Proxy Address: {}:{}\n".format(
-        PROXY_HOST or LISTEN_HOST, HTTP_PORT
-    )
-    stats = StatusMonitor(initial_output)
-    logging.getLogger().addHandler(stats)
-
-    thread = threading.Thread(target=run_wpad_server, args=(wpad_server,))
-    thread.daemon = True
-    thread.start()
-
-    async def main():
-        server = AsyncProxyServer(
-            AsyncSocks5Handler,
-            listen_hosts=LISTEN_HOST,
-            listen_port=SOCKS_PORT,
-            traffic_stats=stats,
-            resolver=resolver,
-            connect_host_ipv4=CONNECT_HOST_IPV4,
-            connect_host_ipv6=CONNECT_HOST_IPV6,
-            system_dns_suffixes=TAILNET_DNS_SUFFIXES,
-            plain_hostnames_via_system_dns=PLAIN_HOSTNAMES_VIA_PHONE,
-        )
-        asyncio.create_task(server.run())
-
-        server = AsyncProxyServer(
-            AsyncHTTPProxyHandler,
-            listen_hosts=LISTEN_HOST,
-            listen_port=HTTP_PORT,
-            traffic_stats=stats,
-            resolver=resolver,
-            connect_host_ipv4=CONNECT_HOST_IPV4,
-            connect_host_ipv6=CONNECT_HOST_IPV6,
-            system_dns_suffixes=TAILNET_DNS_SUFFIXES,
-            plain_hostnames_via_system_dns=PLAIN_HOSTNAMES_VIA_PHONE,
-        )
-        asyncio.create_task(server.run())
-
-        await stats.render_forever()
-
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("Shutting down.")
-        wpad_server.shutdown()
+    sys.exit(main())

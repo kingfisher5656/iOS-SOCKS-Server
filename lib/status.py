@@ -4,9 +4,11 @@
 import asyncio
 import logging
 import sys
+import threading
 import time
+from typing import Any, Callable
 
-if "Pythonista" in sys.executable:
+if "Pythonista" in (sys.executable or ""):
     import console
 
 
@@ -16,24 +18,27 @@ class ThroughputTracker:
         self._window = 0
         self._average = 0.0
         self._total = 0
-        self._last_update = time.time()
+        self._last_update = time.monotonic()
+        self._lock = threading.Lock()
 
     def add(self, amount: int) -> None:
-        self._window += amount
+        with self._lock:
+            self._window += amount
 
     def update(self) -> tuple[float, int]:
-        now = time.time()
-        duration = now - self._last_update
-        if duration < 0.1:
-            return (self._average, self._total)
+        with self._lock:
+            now = time.monotonic()
+            duration = now - self._last_update
+            if duration < 0.1:
+                return (self._average, self._total + self._window)
 
-        self._last_update = now
-        new_speed = self._window / duration
-        smoothing = self._smoothing**duration
-        self._average = smoothing * self._average + (1 - smoothing) * new_speed
-        self._total += self._window
-        self._window = 0
-        return (self._average, self._total)
+            self._last_update = now
+            new_speed = self._window / duration
+            smoothing = self._smoothing ** duration
+            self._average = smoothing * self._average + (1 - smoothing) * new_speed
+            self._total += self._window
+            self._window = 0
+            return (self._average, self._total)
 
 
 class TrafficStats:
@@ -66,25 +71,34 @@ class SimpleTrafficStats(TrafficStats):
         self.connections += 1
 
     def remove_connection(self) -> None:
-        self.connections -= 1
+        self.connections = max(0, self.connections - 1)
 
 
 class StatusMonitor(TrafficStats, logging.Handler):
     def __init__(
         self,
-        banner: str,
+        banner: str | Callable[[], str] = "",
         interval: float = 1,
         smoothing: float = 0.5,
         log_level: int = logging.NOTSET,
     ):
         logging.Handler.__init__(self, log_level)
-        self.banner = banner
+        self._banner = banner
         self.interval = interval
         self.inbound = ThroughputTracker(smoothing)
         self.outbound = ThroughputTracker(smoothing)
         self.num_connections = 0
+        self.total_connections = 0
         self.messages: list[str] = []
         self.num_errors = 0
+        self.started_at = time.monotonic()
+        self._lock = threading.Lock()
+
+    def set_banner(self, banner: str | Callable[[], str]) -> None:
+        self._banner = banner
+
+    def get_banner(self) -> str:
+        return self._banner() if callable(self._banner) else self._banner
 
     def add_inbound(self, nbytes: int) -> None:
         self.inbound.add(nbytes)
@@ -93,55 +107,90 @@ class StatusMonitor(TrafficStats, logging.Handler):
         self.outbound.add(nbytes)
 
     def add_connection(self) -> None:
-        self.num_connections += 1
+        with self._lock:
+            self.num_connections += 1
+            self.total_connections += 1
 
     def remove_connection(self) -> None:
-        self.num_connections -= 1
+        with self._lock:
+            self.num_connections = max(0, self.num_connections - 1)
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.messages.append(self.format(record))
-        if len(self.messages) > 5:
-            self.messages = self.messages[-5:]
-        if record.levelno >= logging.ERROR:
-            self.num_errors += 1
+        msg = self.format(record)
+        with self._lock:
+            self.messages.append(msg)
+            if len(self.messages) > 20:
+                self.messages = self.messages[-20:]
+            if record.levelno >= logging.ERROR:
+                self.num_errors += 1
 
-    async def render_forever(self) -> None:
+    def snapshot(self) -> dict[str, Any]:
+        """Thread-safe snapshot for the Web UI and status CLI."""
+        in_bps, in_total = self.inbound.update()
+        out_bps, out_total = self.outbound.update()
+        megabit = 1024 * 1024 / 8
+        with self._lock:
+            conns = self.num_connections
+            total_conns = self.total_connections
+            errors = self.num_errors
+            messages = list(self.messages[-10:])
+        return {
+            "in_mbps": round(in_bps / megabit, 2),
+            "out_mbps": round(out_bps / megabit, 2),
+            "in_bytes": in_total,
+            "out_bytes": out_total,
+            "total_bytes": in_total + out_total,
+            "connections": conns,
+            "total_connections": total_conns,
+            "errors": errors,
+            "messages": messages,
+            "uptime_seconds": int(time.monotonic() - self.started_at),
+        }
+
+    def render_once(self) -> None:
+        snap = self.snapshot()
+        megabyte = 1024 * 1024
+
+        if "Pythonista" in (sys.executable or ""):
+            console.clear()
+        else:
+            # Home + clear screen (avoids full terminal reset flicker in a-Shell)
+            print("\033[2J\033[H", end="")
+
+        banner = self.get_banner()
+        if banner:
+            print(banner)
+
+        print(f"{'Direction':<12} | {'Traffic (Mbps)':<15}")
+        print(f"{'-'*12} | {'-'*15}")
+        print(f"{'In':<12} | {snap['in_mbps']:<15.2f}")
+        print(f"{'Out':<12} | {snap['out_mbps']:<15.2f}")
+        print()
+        print(f"{'Connections:':<12} {snap['connections']:>6}")
+        print(f"{'Total In:':<12} {snap['in_bytes'] / megabyte:>6.2f} MB")
+        print(f"{'Total Out:':<12} {snap['out_bytes'] / megabyte:>6.2f} MB")
+        print(f"{'Total:':<12} {snap['total_bytes'] / megabyte:>6.2f} MB")
+        print()
+        if snap["errors"]:
+            print(f"Errors: {snap['errors']}")
+        if snap["messages"]:
+            print("Recent log messages:")
+            for msg in snap["messages"][-5:]:
+                print(f"    {msg}")
+        sys.stdout.flush()
+
+    async def render_forever(self, stop_event: asyncio.Event | None = None) -> None:
+        self.render_once()
         while True:
-            await asyncio.sleep(self.interval)
-
-            # Clear the console
-            if "Pythonista" in sys.executable:
-                console.clear()
+            if stop_event is not None:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=self.interval)
+                    return
+                except asyncio.TimeoutError:
+                    pass
             else:
-                print("\033c", end="")
-
-            print(self.banner)
-
-            inbound_average, inbound_total = self.inbound.update()
-            outbound_average, outbound_total = self.outbound.update()
-            megabit = 1024 * 1024 / 8
-            megabyte = 1024 * 1024
-
-            # Print the table
-            print(f"{'Direction':<12} | {'Traffic (Mbps)':<15}")
-            print(f"{'-'*12} | {'-'*15}")
-            print(f"{'In':<12} | {inbound_average / megabit:<15.2f}")
-            print(f"{'Out':<12} | {outbound_average / megabit:<15.2f}")
-            # Print a blank line
-            print()
-            print(f"{'Connections:':<12} {self.num_connections:>6}")
-            print(f"{'Total In:':<12} {inbound_total / megabyte:>6.2f} MB")
-            print(f"{'Total Out:':<12} {outbound_total / megabyte:>6.2f} MB")
-            print(
-                f"{'Total:':<12} {(inbound_total + outbound_total) / megabyte:>6.2f} MB"
-            )
-            print()
-            if self.num_errors:
-                print(f"Errors: {self.num_errors}")
-            if self.messages:
-                print("Last 5 log messages:")
-                for msg in self.messages:
-                    print(f"    {msg}")
+                await asyncio.sleep(self.interval)
+            self.render_once()
 
 
 if __name__ == "__main__":
@@ -152,7 +201,7 @@ if __name__ == "__main__":
 
     async def random_traffic() -> None:
         stats.add_connection()
-        while 1:
+        while True:
             await asyncio.sleep(0.1)
             stats.add_inbound(random.randrange(100000))
             stats.add_outbound(random.randrange(100000))

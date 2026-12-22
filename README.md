@@ -1,80 +1,105 @@
-# What
+# iOS-SOCKS-Server
 
-A simple HTTP/SOCKS proxy designed to run on Pythonista on iOS, letting you fake-tether your devices to a phone. 
+A lightweight, zero-fiddling HTTP/SOCKS5/WPAD tethering proxy for **a-Shell**, **a-Shell mini**, and **Pythonista** on iOS. Lets tethered devices share your phone's cellular connection (and optional Tailscale tailnet or VPN) without carrier tethering restrictions.
 
-# Installation
+Inspired by [BariStore](https://github.com/barismd/BariStore)'s a-Shell architecture: one-line install, built-in Web UI, silent-audio background keepalive, 1-tap Home Screen icon, and automatic socket recovery.
 
-- Install Pythonista from the [App Store](https://apps.apple.com/us/app/pythonista-3/id1085978097). It's a paid app, but it's worth every penny if you are a power user.
-- Download the code from [GitHub](https://github.com/nneonneo/iOS-SOCKS-Server/archive/master.zip).
-- Open the Files app, navigate to Downloads, and tap on the zip file to uncompress it.
-- Move the resulting `iOS-SOCKS-Server` folder to the Pythonista iCloud directory
-- Open Pythonista, navigate to iCloud, `iOS-SOCKS-Server` and open the `socks5.py` script.
-- Optionally, you can tap on the wrench and select `Shortcuts...` to add the script to your home screen. 
-- The script also runs in [a-Shell](https://apps.apple.com/app/a-shell/id1473805438): `cd` into the folder and run `python3 socks5.py`.
+---
 
-# Configuration
+## Quick Install (a-Shell / a-Shell mini — Recommended)
 
-The proxy can be used in a few different configurations, and you may need to update the configuration block at the top of `socks5.py` to suit your needs.
+1. Install the free [a-Shell](https://apps.apple.com/app/id1473805438) or [a-Shell mini](https://apps.apple.com/app/id1543537943) app from the App Store.
+2. Open a-Shell and paste this single line:
 
-If you want to connect your phone to a VPN, and tunnel all proxied traffic through that VPN, set `USE_PHONE_VPN = True` and `USE_SYSTEM_DNS = True`. Otherwise, set `USE_PHONE_VPN = False`.
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/tailscale-support/install.sh | sh
+   ```
 
-For connectivity, you have a few options:
+3. Type `socks5` and press Return.
 
-- If you are able to enable tethering, this is the simplest option. Turn on tethering, connect all your devices to the hotspot, and configure them to use the proxy (see below for platform-specific instructions). Set `PROXY_HOST = "172.20.10.1"` (the default).
-- You can connect all devices (phone + clients) to the same WiFi network. Set `PROXY_HOST` to the phone's WiFi address and set `USE_SYSTEM_DNS = False`. This proxy will route outgoing proxied traffic to the cell network even though the WiFi network has priority.
-    - You can also create an ad-hoc (computer-to-computer) network and connect all devices to that, if no ambient WiFi is available.
+That's it! The built-in dashboard opens inside a-Shell with:
+- **1-tap Copy** for PAC URL, SOCKS5, and HTTP Proxy addresses
+- **Silent-audio background keepalive** (mixed with other apps, no Now Playing hijacking) so you can switch apps or lock your screen while tethered devices stay connected
+- **Start in any order**: start `socks5` *before* or *after* devices join Personal Hotspot, and disconnect/reconnect without restarting
+- **Live settings** saved to `~/Documents/.ios-socks/settings.json` — no editing Python files
+- **Automatic socket recovery** if iOS ever suspends a-Shell during a phone call or interruption
+- **1-tap Home Screen icon** (via `.mobileconfig` Web Clip in Tools › Add to Home Screen, or a Shortcut)
 
-`OUTGOING_ROUTING` decides how the proxy's own connections pick a network. The default, `"auto"`, picks `"pinned"` when clients reach the proxy over the phone's WiFi address (every connection is bound to the cellular address, or to a full-tunnel VPN with `USE_PHONE_VPN`), and `"system"` otherwise, for example over the hotspot (iOS routes each connection, exactly as it does for other apps).
+### Commands
 
-`LISTEN_HOST = "auto"` (the default) makes the proxy listen only on the hotspot or WiFi address shown at startup. Start the script after your devices have joined the hotspot, so that it can find that address: if it finds neither address, it falls back to listening on every interface and says so at startup. Set `LISTEN_HOST = "0.0.0.0"` to always listen on every interface.
+| Command | Description |
+|---|---|
+| `socks5` | Start the proxy and open the built-in dashboard (or reopen it if already running). |
+| `socks5 --cli` | Run in terminal-only mode without opening the in-app browser. |
+| `socks5 status` | Show status, addresses, and live traffic of the running proxy. |
+| `socks5 stop` | Cleanly stop the running proxy and release background audio. |
+| `socks5 update` | Self-update from GitHub (validates before replacing; add `--force` to reinstall). |
+| `socks5 --no-keepalive` | Run without silent-audio background keepalive. |
+| `socks5 --routing auto\|system\|pinned` | Override outgoing routing mode for this run. |
+| `socks5 --allow-all` | Listen on all interfaces without the local-client allowlist. |
 
-# Tailscale
+### 1-Tap Home Screen Launch
 
-If the Tailscale app is on in the phone, tethered devices can reach your tailnet through the proxy: tailnet devices by address (`100.x.y.z`, `fd7a:115c:a1e0::…`) or MagicDNS name, subnet routes, and your exit node if you select one. The devices don't need Tailscale installed. (If a device can run Tailscale itself, installing it there gives it its own identity and full access, and is usually better.)
+- **Profile (no Shortcut needed):** In the running dashboard, tap **Tools › Add to Home Screen › Install**, tap Allow in Safari, then **Settings › Profile Downloaded › Install**. Tapping the Home Screen icon launches a-Shell and runs `socks5` directly.
+- **Shortcuts app:** Create a Shortcut with a-Shell's **Execute Command** action (`socks5`, Show More › Open the app: **Yes**), then **ⓘ › Add to Home Screen**.
 
-- Use Personal Hotspot, and keep `OUTGOING_ROUTING` at `"auto"` or `"system"`. In `"pinned"` mode tailnet devices are not reachable. You can turn Tailscale on or off while the proxy runs.
-- Make the client send hostnames to the proxy, so that the phone resolves MagicDNS names:
-    - curl: `curl --socks5-hostname 172.20.10.1:9876 http://my-nas/` (or `-x socks5h://172.20.10.1:9876`)
-    - Firefox: tick "Proxy DNS when using SOCKS v5". Chrome does this by default, and the HTTP proxy always does.
-    - SSH: `ssh -o ProxyCommand='nc -X 5 -x 172.20.10.1:9876 %h %p' user@my-nas`
-- The PAC file sends tailnet names (`TAILNET_DNS_SUFFIXES`), bare names such as `my-nas` (`PLAIN_HOSTNAMES_VIA_PHONE`) and tailnet addresses to the proxy. It sends private addresses (`10.x`, `172.16–31.x`, `192.168.x`) `DIRECT`, so add any subnet routes you use to `TAILNET_ROUTES`, for example `TAILNET_ROUTES = ["192.168.1.0/24"]`.
-- Names under `TAILNET_DNS_SUFFIXES`, and bare names, are always resolved by the phone's own resolver, where MagicDNS answers, even with `USE_SYSTEM_DNS = False`. Add any split-DNS domains you use in Tailscale to that list.
+---
 
-Things to know:
+## Pythonista Installation (Alternative)
 
-- On the tailnet, tethered devices act as your phone: your phone's access rules apply, and tailnet devices cannot connect to them.
-- The proxy has no password: anyone on your hotspot can reach your tailnet through it. Keep `LISTEN_HOST = "auto"` and check that the startup message doesn't say "Listening on all interfaces": listening on every interface also offers the proxy to other tailnet devices.
-- Only TCP (and SOCKS UDP, for the few clients that support it) goes through the proxy, so `ping` to tailnet devices won't work.
-- With an exit node selected, proxied traffic goes through the exit node. A Tailscale bug ([tailscale/tailscale#15352](https://github.com/tailscale/tailscale/issues/15352)) can stop tethered devices' *direct* (non-proxied) traffic while an exit node is selected.
+- Install [Pythonista 3](https://apps.apple.com/us/app/pythonista-3/id1085978097) from the App Store.
+- Download this repository as a zip, uncompress it in Files, and move the folder to Pythonista's iCloud directory.
+- Open `socks5.py` and tap Run (optional: wrench › `Shortcuts...` to add a Home Screen shortcut).
 
-# Running
+---
 
-- Connect your devices to the same WiFi network as your phone. If there's no suitable network, you can create a computer-to-computer (ad-hoc) network using your laptop and connect to it with your phone.
-- Open the home screen shortcut (if you made one), or open the `socks5.py` script in Pythonista and hit Run. 
-- Point your devices at the PAC URL (also called script URL, script address, etc.), or configure them to use the SOCKS proxy listed.
-    - For iOS devices: open Settings, tap on Wi-Fi, tap on the (i) icon next to the network, scroll down to HTTP Proxy, tap on Configure Proxy, select Automatic, and enter the PAC URL as displayed in Pythonista in the URL field (the URL will look like http://123.123.123.123:8080/wpad.dat).
-    - For macOS: open System Preferences -> Network, click on Wi-Fi, hit Advanced..., and under Proxies check SOCKS Proxy and set the host:port to the SOCKS Address as displayed in Pythonista (this will be of the form 123.123.123.123:9876).
-        - If you are using an ad-hoc Wi-Fi network (i.e. Wi-Fi menu -> Create Network), you will need to do some extra setup here. Under the TCP/IP tab, copy the existing 169.254.y.z IPv4 address, then switch Configure IPv4 to Manually, enter the 169.254.y.z IP address in both IPv4 Address and Router, and enter 255.255.0.0 as Subnet Mask. Under the DNS tab, add 169.254.y.z to the DNS Servers list.
-        - Make sure you set proxy settings in any other application that is not using the system proxy settings.
-    - For Windows or Linux, please follow the appropriate instructions for configuring a proxy on your system. It is recommended that you use the PAC URL if possible (also called a setup script or automatic configuration script).
-        - On Windows, you may consider using the [SSTap](https://sourceforge.net/projects/sstap/) project to force all connections to go through the proxy. Disclaimer: this project does not have any affiliation with SSTap and cannot provide support for any issues that arise from its use.
-    - For Android: open Settings, Wi-Fi, select your network, expand the Advanced Settings, change the proxy setting to Manual, and enter the host and port for the *HTTP proxy*. Note that SOCKS proxy support on Android is limited, even when using the PAC URL, so the HTTP proxy is recommended.
-        - Many applications on Android do not respect proxy settings, unfortunately, and in those cases you will have to configure the apps manually or use an app like Proxifier to force apps to use the proxy.
+## Modes & Configuration
 
-# Why
+Everything works out of the box with zero edits. You can change settings live in the dashboard, via CLI flags, or in the configuration block at the top of `socks5.py`:
 
-Recently, while travelling, I found out that Google Fi doesn't support tethering on iOS (I guess it's a feature they want to keep Android-exclusive or something?). Since my phone has a nice, fast, unblocked connection, I wanted to let my computer access it too.
+- **Personal Hotspot (simplest, Tailscale works):** Turn on Personal Hotspot and run `socks5` (before or after connecting clients). `OUTGOING_ROUTING = "auto"` automatically chooses `"system"` routing so iOS routes each connection normally—cellular for the Internet, Tailscale for your tailnet.
+- **Shared Wi-Fi / Ad-Hoc Wi-Fi fake-tethering:** Connect your phone and client devices to the same Wi-Fi network. `OUTGOING_ROUTING = "auto"` automatically chooses `"pinned"` mode, binding outgoing connections and DNS to cellular (`pdp_ip*`)—or to a full-tunnel phone VPN when `USE_PHONE_VPN = True`—even though Wi-Fi has priority.
+- **Access control (`LISTEN_HOST = "auto"`):** Listens on `0.0.0.0` so Hotspot clients can connect before or after startup and survive Hotspot reconnects, while strictly allowing only local Hotspot (`172.20.10.0/24`), active Wi-Fi LAN subnets, link-local, and loopback peers. Connections arriving from Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) or the Internet are automatically rejected unless `--allow-all` / `LISTEN_HOST = "0.0.0.0"` is explicitly set.
 
-I previously wrote [Socks5-iOS](https://github.com/nneonneo/socks5-ios) for doing exactly this, but it turned out to be quite cumbersome to deploy and modify. Plus, the app expires frequently (if you don't have an iOS developer account), which makes it annoying if you need it in a pinch. Enter Pythonista - an App Store app which puts a complete Python interpreter on iOS.
+---
 
-This script can be used to implement a functional alternative to tethering, which I refer to fake-tethering. Fake-tethering has some substantial advantages over standard iOS tethering. It works even when carriers ban tethering, and it bypasses limits set on tethering speed since all connections originate from the phone.
+## Tailscale
 
-While it's easiest to use this with websites, it's actually possible to tunnel any TCP connection over a SOCKS proxy. For example, here's how you would proxy an SSH connection:
+If the Tailscale app is on in your phone, tethered devices can reach your tailnet through the proxy—tailnet IPs (`100.x.y.z`, `fd7a:115c:a1e0::…`), MagicDNS names, subnet routes, and exit nodes—without installing Tailscale on the tethered devices.
 
-`ssh -o ProxyCommand='nc -X 5 -x <IP>:9876 %h %p' user@host`
+- Use Personal Hotspot and keep `OUTGOING_ROUTING` on `"auto"` or `"system"`. You can toggle Tailscale on or off while the proxy runs—no restart needed.
+- Make sure clients send hostnames to the proxy so the phone resolves MagicDNS names:
+  - **curl:** `curl --socks5-hostname 172.20.10.1:9876 http://my-nas/` (or `-x socks5h://172.20.10.1:9876`)
+  - **Firefox:** enable *"Proxy DNS when using SOCKS v5"*. Chrome does this by default, and the HTTP proxy always resolves on the phone.
+  - **SSH:** `ssh -o ProxyCommand='nc -X 5 -x 172.20.10.1:9876 %h %p' user@my-nas`
+- **Subnet routes:** The PAC file sends private LAN addresses (`10.x`, `172.16–31.x`, `192.168.x`) `DIRECT`. Add any Tailscale subnet routes (e.g. `192.168.1.0/24`) in the dashboard's **Tailscale Subnet Routes** field (or `TAILNET_ROUTES` in `socks5.py`).
+- **Things to know:**
+  - Tethered devices inherit your phone's Tailscale identity and ACLs; only TCP (and SOCKS5 UDP) goes through the proxy (`ping` won't work).
+  - With an exit node selected, proxied traffic goes through the exit node; a Tailscale bug ([tailscale/tailscale#15352](https://github.com/tailscale/tailscale/issues/15352)) can interrupt tethered devices' *direct* (non-proxied) traffic.
 
-# Troubleshooting
+---
 
-## Doesn't work with an ad-hoc network on macOS
+## Client Setup
 
-macOS appears to incorrectly assess the Internet as unreachable with an ad-hoc network, even if a proxy is configured. A workaround for this, tested on macOS 10.14, is described under [issue #1](https://github.com/nneonneo/iOS-SOCKS-Server/issues/1#issuecomment-583989079).
+Point your tethered devices at the **PAC URL** (recommended), **SOCKS5 Address**, or **HTTP Proxy Address** shown in the dashboard:
+
+- **iOS / iPadOS:** Settings › Wi-Fi › **(i)** next to your hotspot/network › **Configure Proxy › Automatic** › paste the PAC URL (`http://172.20.10.1:8088/wpad.dat`).
+- **macOS:** System Settings › Network › Wi-Fi › **Details… › Proxies** › enable **Automatic Proxy Configuration** (PAC URL) or **SOCKS Proxy** (`172.20.10.1:9876`).
+  - For an ad-hoc (computer-to-computer) Wi-Fi network: under TCP/IP copy the `169.254.y.z` address, switch Configure IPv4 to Manually, set IPv4 Address and Router to `169.254.y.z` with Subnet Mask `255.255.0.0`, and add `169.254.y.z` under DNS.
+- **Windows / Linux:** Configure the system proxy with the PAC URL (`http://172.20.10.1:8088/wpad.dat`), or configure SOCKS5 (`172.20.10.1:9876`) / HTTP (`172.20.10.1:9877`). An HTTP-only PAC is also served at `http://172.20.10.1:8088/http.pac`.
+- **Android:** Settings › Wi-Fi › network › Advanced › Proxy: **Manual** › enter the **HTTP Proxy** host and port (`172.20.10.1` and `9877`), as Android's system proxy has limited SOCKS5 support.
+
+---
+
+## Troubleshooting
+
+### Background audio / Keepalive
+- Silent audio uses `AVAudioSessionCategoryPlayback` with `MixWithOthers`, so music, podcasts, and videos keep playing normally and no Now Playing widget appears.
+- If a phone call or Bluetooth audio route change interrupts the audio engine, the 2-second watchdog automatically rebuilds and restarts it.
+- If iOS ever suspends a-Shell anyway, the socket watchdog detects the interruption and automatically rebinds the SOCKS5, HTTP, WPAD, and Dashboard listeners.
+
+### Local Network permission on shared Wi-Fi
+- If clients cannot connect over shared Wi-Fi, make sure **Settings › Privacy & Security › Local Network › a-Shell** (or **a-Shell mini**) is turned on.
+
+### Ad-hoc Wi-Fi on macOS
+- macOS may incorrectly treat an ad-hoc network as offline even with a proxy set. See [issue #1](https://github.com/nneonneo/iOS-SOCKS-Server/issues/1#issuecomment-583989079) for a workaround.

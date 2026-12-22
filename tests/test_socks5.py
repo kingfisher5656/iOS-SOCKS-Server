@@ -1,0 +1,683 @@
+"""Comprehensive test suite for iOS-SOCKS-Server (a-Shell, keepalive, proxy core, Web UI, installer)."""
+
+import asyncio
+import io
+import json
+import os
+import plistlib
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import socks5
+from lib import VERSION, ashell, awake, home, ifaddrs, netinfo, state, status, updater, validate, webui
+from lib.http_proxy_server import AsyncHTTPProxyHandler
+from lib.proxy_server import AsyncProxyServer, CustomSourceAddressResolver, SplitAddressResolver
+from lib.socks5_server import AsyncSocks5Handler, SOCKS_VERSION, Socks5AddressType, UdpForwarder
+
+
+def _mk_iface(name: str, family: int, addr: str, mask: str | None = None, flags: int = ifaddrs.IFF_UP | ifaddrs.IFF_RUNNING):
+    return ifaddrs.Interface(
+        name,
+        flags,
+        ifaddrs.SocketAddress(family, addr),
+        ifaddrs.SocketAddress(family, mask) if mask else None,
+        None,
+    )
+
+
+class TestValidateAndState(unittest.TestCase):
+    def test_validate_repo(self):
+        validate.check(ROOT)
+
+    def test_remove_tree_nested(self):
+        base = tempfile.mkdtemp(prefix="iossocks_test_")
+        try:
+            nested = os.path.join(base, "a", "b", "c")
+            os.makedirs(nested)
+            with open(os.path.join(nested, "f.txt"), "w") as f:
+                f.write("hi")
+            os.symlink(os.path.join(nested, "f.txt"), os.path.join(base, "a", "link"))
+            state.remove_tree(base)
+            self.assertFalse(os.path.exists(base))
+        finally:
+            if os.path.exists(base):
+                state.remove_tree(base)
+
+    def test_settings_normalization_and_persistence(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_home_")
+        old = os.environ.get("IOS_SOCKS_HOME")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+        try:
+            clean = state.normalize_settings(
+                {
+                    "outgoing_routing": "invalid",
+                    "socks_port": 999999,
+                    "http_port": 8123,
+                    "keepalive": False,
+                    "tailnet_routes": [" 192.168.1.0/24 ", ""],
+                }
+            )
+            self.assertEqual(clean["outgoing_routing"], "auto")
+            self.assertEqual(clean["socks_port"], 9876)
+            self.assertEqual(clean["http_port"], 8123)
+            self.assertFalse(clean["keepalive"])
+            self.assertEqual(clean["tailnet_routes"], ["192.168.1.0/24"])
+
+            saved = state.save_settings({"keepalive": False, "outgoing_routing": "system"})
+            self.assertFalse(saved["keepalive"])
+            loaded = state.load_settings()
+            self.assertEqual(loaded["outgoing_routing"], "system")
+            self.assertFalse(loaded["keepalive"])
+        finally:
+            if old is None:
+                os.environ.pop("IOS_SOCKS_HOME", None)
+            else:
+                os.environ["IOS_SOCKS_HOME"] = old
+            state.remove_tree(tmp)
+
+
+class TestHomeProfile(unittest.TestCase):
+    def test_profile_and_png(self):
+        old = os.environ.get("APPNAME")
+        try:
+            os.environ["APPNAME"] = "a-Shell-mini"
+            raw = home.build_profile()
+            parsed = plistlib.loads(raw)
+            clip = parsed["PayloadContent"][0]
+            self.assertEqual(clip["PayloadType"], "com.apple.webClip.managed")
+            self.assertEqual(clip["URL"], "ashellmini://socks5")
+            self.assertTrue(clip["FullScreen"])
+            self.assertTrue(clip["Icon"].startswith(b"\x89PNG\r\n\x1a\n"))
+
+            os.environ["APPNAME"] = "a-Shell"
+            parsed2 = plistlib.loads(home.build_profile())
+            self.assertEqual(parsed2["PayloadContent"][0]["URL"], "ashellplus://socks5")
+        finally:
+            if old is None:
+                os.environ.pop("APPNAME", None)
+            else:
+                os.environ["APPNAME"] = old
+
+
+class TestKeepAlive(unittest.TestCase):
+    def test_keepalive_recovery_and_rebuild(self):
+        events = []
+
+        class FakeSilence:
+            instances = 0
+
+            def __init__(self):
+                FakeSilence.instances += 1
+                self.id = FakeSilence.instances
+                self.checks = 0
+                events.append(("init", self.id))
+
+            def check(self):
+                self.checks += 1
+                if self.id == 1 and self.checks == 1:
+                    return True  # simulated brief interruption restart
+                if self.id == 1 and self.checks == 2:
+                    raise OSError("route changed")
+                return False
+
+            def close(self):
+                events.append(("close", self.id))
+
+        ka = awake.KeepAlive(silence_factory=FakeSilence, poll_interval=0.05)
+        self.assertTrue(ka.start(wait_timeout=1.0))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and FakeSilence.instances < 2:
+            time.sleep(0.03)
+        st = ka.status()
+        self.assertGreaterEqual(FakeSilence.instances, 2)
+        self.assertTrue(st["active"])
+        self.assertGreaterEqual(st["restarts"], 2)
+        ka.stop()
+        self.assertFalse(ka.status()["active"])
+        self.assertIn(("close", 1), events)
+        self.assertIn(("close", 2), events)
+
+    def test_keepalive_graceful_failure(self):
+        def unavailable():
+            raise awake.UnavailableError("no AVAudioSession")
+
+        ka = awake.KeepAlive(silence_factory=unavailable, poll_interval=0.05)
+        self.assertFalse(ka.start(wait_timeout=1.0))
+        st = ka.status()
+        self.assertFalse(st["active"])
+        self.assertIn("no AVAudioSession", st["error"] or "")
+        ka.stop()
+
+    def test_keepalive_retries_after_transient_startup_error(self):
+        attempts = []
+
+        class FlakySilence:
+            def __init__(self):
+                attempts.append(1)
+                if len(attempts) == 1:
+                    raise OSError("temporary phone call interruption")
+
+            def check(self):
+                return False
+
+            def close(self):
+                pass
+
+        ka = awake.KeepAlive(silence_factory=FlakySilence, poll_interval=0.05)
+        self.assertFalse(ka.start(wait_timeout=1.0))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not ka.status()["active"]:
+            time.sleep(0.03)
+        self.assertTrue(ka.status()["active"])
+        self.assertGreaterEqual(len(attempts), 2)
+        ka.stop()
+
+
+class TestNetInfo(unittest.TestCase):
+    def test_real_ifaddrs_runs(self):
+        ifaces = ifaddrs.get_interfaces()
+        self.assertIsInstance(ifaces, list)
+        self.assertGreater(len(ifaces), 0)
+
+    def test_hotspot_and_tailscale(self):
+        ifaces = [
+            _mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0"),
+            _mk_iface("bridge100", socket.AF_INET, "172.20.10.1", "255.255.255.240"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.99.0.5", "255.255.255.0"),
+            _mk_iface("utun4", socket.AF_INET, "100.100.1.2", "255.192.0.0"),
+            _mk_iface("utun4", socket.AF_INET6, "fd7a:115c:a1e0::1234"),
+        ]
+        ns = netinfo.detect_network(interfaces=ifaces)
+        self.assertEqual(ns.proxy_iface_kind, "hotspot")
+        self.assertEqual(ns.proxy_host, "172.20.10.1")
+        self.assertEqual(ns.outgoing_routing, "system")
+        self.assertTrue(ns.use_system_dns)
+        self.assertEqual(ns.tailscale_iface, "utun4")
+        self.assertEqual(ns.tailscale_addr, "100.100.1.2")
+
+        # Peer allowlist: hotspot & loopback allowed; Tailscale & Internet blocked
+        self.assertTrue(ns.peer_allowed("127.0.0.1", "auto"))
+        self.assertTrue(ns.peer_allowed("172.20.10.2", "auto"))
+        self.assertFalse(ns.peer_allowed("100.100.1.5", "auto"))
+        self.assertFalse(ns.peer_allowed("fd7a:115c:a1e0::99", "auto"))
+        self.assertFalse(ns.peer_allowed("8.8.8.8", "auto"))
+        self.assertTrue(ns.peer_allowed("100.100.1.5", "0.0.0.0"))
+
+    def test_usb_tethering_classified_as_hotspot(self):
+        ifaces = [
+            _mk_iface("en5", socket.AF_INET, "172.20.10.1", "255.255.255.240"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.50.0.1"),
+        ]
+        ns = netinfo.detect_network(interfaces=ifaces)
+        self.assertEqual(ns.proxy_iface_kind, "hotspot")
+        self.assertEqual(ns.outgoing_routing, "system")
+
+    def test_shared_wifi_pins_to_cellular_not_awdl(self):
+        ifaces = [
+            _mk_iface("en2", socket.AF_INET, "192.168.42.10", "255.255.255.0"),
+            _mk_iface("awdl0", socket.AF_INET, "169.254.9.9", "255.255.0.0"),
+            _mk_iface("ap1", socket.AF_INET, "172.16.0.1", "255.255.255.0"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.200.1.5", "255.255.255.0"),
+            _mk_iface("utun3", socket.AF_INET, "100.64.0.10"),
+            _mk_iface("utun3", socket.AF_INET6, "fd7a:115c:a1e0::abcd"),
+        ]
+        ns = netinfo.detect_network(interfaces=ifaces)
+        self.assertEqual(ns.proxy_iface_kind, "wifi")
+        self.assertEqual(ns.proxy_iface_name, "en2")
+        self.assertEqual(ns.proxy_host, "192.168.42.10")
+        self.assertEqual(ns.outgoing_routing, "pinned")
+        self.assertEqual(ns.connect_host_ipv4, "10.200.1.5")
+        self.assertEqual(ns.connect_iface_ipv4, "pdp_ip0")
+        self.assertFalse(ns.use_system_dns)
+        self.assertTrue(ns.peer_allowed("192.168.42.99", "auto"))
+        self.assertFalse(ns.peer_allowed("192.168.99.1", "auto"))
+
+    def test_ifconfig_parser(self):
+        sample = """lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+bridge100: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 172.20.10.1 netmask 0xfffffff0 broadcast 172.20.10.15
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+\tinet 100.100.1.2 --> 100.100.1.2 netmask 0xffff0000
+\tinet6 fd7a:115c:a1e0::1%utun4 prefixlen 48
+"""
+        parsed = netinfo._parse_ifconfig(sample)
+        ns = netinfo.detect_network(interfaces=parsed)
+        self.assertEqual(ns.proxy_host, "172.20.10.1")
+        self.assertEqual(ns.tailscale_iface, "utun4")
+
+
+class TestAsyncProxies(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # Start a local TCP echo server
+        async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            try:
+                while True:
+                    data = await reader.read(4096)
+                    if not data:
+                        break
+                    writer.write(b"ECHO:" + data)
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        self.echo_srv = await asyncio.start_server(echo, "127.0.0.1", 0)
+        self.echo_port = self.echo_srv.sockets[0].getsockname()[1]
+
+        # Start a tiny local HTTP origin server that records request method & headers
+        self.last_http_req = b""
+
+        async def http_origin(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            try:
+                req = bytearray()
+                while b"\r\n\r\n" not in req:
+                    chunk = await reader.read(4096)
+                    if not chunk:
+                        break
+                    req += chunk
+                self.last_http_req = bytes(req)
+                body = b"OK-PATCH"
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: "
+                    + str(len(body)).encode()
+                    + b"\r\nConnection: close\r\n\r\n"
+                    + body
+                )
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        self.http_origin_srv = await asyncio.start_server(http_origin, "127.0.0.1", 0)
+        self.http_origin_port = self.http_origin_srv.sockets[0].getsockname()[1]
+
+    async def asyncTearDown(self):
+        self.echo_srv.close()
+        await self.echo_srv.wait_closed()
+        self.http_origin_srv.close()
+        await self.http_origin_srv.wait_closed()
+
+    async def test_socks5_connect_half_close_and_restart(self):
+        srv = AsyncProxyServer(
+            AsyncSocks5Handler,
+            listen_hosts="127.0.0.1",
+            listen_port=0,
+            idle_timeout=5.0,
+        )
+        raw = await srv.start()
+        port = raw.sockets[0].getsockname()[1]
+        srv.listen_port = port
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(b"\x05\x01\x00")
+            await writer.drain()
+            self.assertEqual(await reader.readexactly(2), b"\x05\x00")
+
+            req = struct.pack("!BBBB4sH", 5, 1, 0, 1, socket.inet_aton("127.0.0.1"), self.echo_port)
+            writer.write(req)
+            await writer.drain()
+            reply = await reader.readexactly(10)
+            self.assertEqual(reply[:2], b"\x05\x00")
+
+            writer.write(b"hello")
+            writer.write_eof()
+            await writer.drain()
+            resp = await reader.read()
+            self.assertEqual(resp, b"ECHO:hello")
+            writer.close()
+            await writer.wait_closed()
+
+            # Test listener restart recovery
+            await srv.restart()
+            reader2, writer2 = await asyncio.open_connection("127.0.0.1", port)
+            writer2.write(b"\x05\x01\x00")
+            await writer2.drain()
+            self.assertEqual(await reader2.readexactly(2), b"\x05\x00")
+            writer2.close()
+            await writer2.wait_closed()
+        finally:
+            await srv.stop()
+
+    async def test_http_proxy_connect_patch_and_error_cleanup(self):
+        srv = AsyncProxyServer(
+            AsyncHTTPProxyHandler,
+            listen_hosts="127.0.0.1",
+            listen_port=0,
+            idle_timeout=5.0,
+        )
+        raw = await srv.start()
+        port = raw.sockets[0].getsockname()[1]
+        try:
+            # 1) HTTP PATCH forwarding & single Connection: close header
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(
+                (
+                    "PATCH http://127.0.0.1:%d/item HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:%d\r\n"
+                    "Connection: keep-alive\r\n"
+                    "Proxy-Connection: keep-alive\r\n"
+                    "Content-Length: 0\r\n\r\n"
+                    % (self.http_origin_port, self.http_origin_port)
+                ).encode()
+            )
+            await w.drain()
+            data = await asyncio.wait_for(r.read(), timeout=3.0)
+            self.assertIn(b"OK-PATCH", data)
+            self.assertEqual(self.last_http_req.lower().count(b"connection:"), 1)
+            self.assertIn(b"Connection: close", self.last_http_req)
+            self.assertNotIn(b"Proxy-Connection", self.last_http_req)
+            w.close()
+            await w.wait_closed()
+
+            # 2) HTTP CONNECT tunnel
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(("CONNECT 127.0.0.1:%d HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n" % (self.echo_port, self.echo_port)).encode())
+            await w.drain()
+            head = await r.readuntil(b"\r\n\r\n")
+            self.assertIn(b"200 Connection established", head)
+            w.write(b"tunnel-data")
+            w.write_eof()
+            await w.drain()
+            self.assertEqual(await r.read(), b"ECHO:tunnel-data")
+            w.close()
+            await w.wait_closed()
+
+            # 3) Unsupported method returns 501 and closes connection cleanly
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"TRACE http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            await w.drain()
+            err = await asyncio.wait_for(r.read(), timeout=3.0)
+            self.assertIn(b"501", err)
+            w.close()
+            await w.wait_closed()
+        finally:
+            await srv.stop()
+
+    async def test_peer_filter_blocks_non_local(self):
+        srv = AsyncProxyServer(
+            AsyncSocks5Handler,
+            listen_hosts="127.0.0.1",
+            listen_port=0,
+            peer_filter=lambda ip: False,
+        )
+        raw = await srv.start()
+        port = raw.sockets[0].getsockname()[1]
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"\x05\x01\x00")
+            try:
+                await w.drain()
+                data = await asyncio.wait_for(r.read(), timeout=2.0)
+                self.assertEqual(data, b"")
+            except ConnectionResetError:
+                pass
+            w.close()
+            try:
+                await w.wait_closed()
+            except OSError:
+                pass
+        finally:
+            await srv.stop()
+
+    async def test_idle_timeout_reaps_zombie_connection(self):
+        # Upstream server that accepts and never sends anything
+        async def silent_server(reader, writer):
+            try:
+                await asyncio.sleep(5)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        silent = await asyncio.start_server(silent_server, "127.0.0.1", 0)
+        silent_port = silent.sockets[0].getsockname()[1]
+        srv = AsyncProxyServer(
+            AsyncSocks5Handler,
+            listen_hosts="127.0.0.1",
+            listen_port=0,
+            idle_timeout=0.3,
+        )
+        raw = await srv.start()
+        port = raw.sockets[0].getsockname()[1]
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"\x05\x01\x00")
+            await w.drain()
+            await r.readexactly(2)
+            w.write(struct.pack("!BBBB4sH", 5, 1, 0, 1, socket.inet_aton("127.0.0.1"), silent_port))
+            await w.drain()
+            await r.readexactly(10)
+            t0 = time.monotonic()
+            eof = await asyncio.wait_for(r.read(), timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(eof, b"")
+            self.assertGreaterEqual(elapsed, 0.2)
+            self.assertLess(elapsed, 1.5)
+            w.close()
+            await w.wait_closed()
+        finally:
+            await srv.stop()
+            silent.close()
+            await silent.wait_closed()
+
+    async def test_restart_and_stop_do_not_hang_with_active_client(self):
+        srv = AsyncProxyServer(
+            AsyncSocks5Handler,
+            listen_hosts="127.0.0.1",
+            listen_port=0,
+            idle_timeout=30.0,
+        )
+        raw = await srv.start()
+        port = raw.sockets[0].getsockname()[1]
+        srv.listen_port = port
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            # Open a SOCKS5 UDP ASSOCIATE and leave it open
+            w.write(b"\x05\x01\x00")
+            await w.drain()
+            self.assertEqual(await r.readexactly(2), b"\x05\x00")
+            w.write(struct.pack("!BBBB4sH", 5, 3, 0, 1, socket.inet_aton("0.0.0.0"), 0))
+            await w.drain()
+            reply = await r.readexactly(10)
+            self.assertEqual(reply[:2], b"\x05\x00")
+
+            # Restart listener while client is STILL connected — must not hang
+            await asyncio.wait_for(srv.restart(), timeout=2.0)
+
+            # New client can connect to the rebound listener immediately
+            r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+            w2.write(b"\x05\x01\x00")
+            await w2.drain()
+            self.assertEqual(await r2.readexactly(2), b"\x05\x00")
+            w2.close()
+            await w2.wait_closed()
+
+            # Stop while client is STILL connected — must not hang
+            await asyncio.wait_for(srv.stop(), timeout=2.0)
+        finally:
+            w.close()
+            try:
+                await w.wait_closed()
+            except OSError:
+                pass
+            await srv.stop()
+
+    async def test_pinned_mode_without_source_refuses_unbound_connect(self):
+        srv = AsyncProxyServer(AsyncSocks5Handler, listen_hosts="127.0.0.1", listen_port=0)
+        srv.configure_routing(
+            connect_host_ipv4=None,
+            connect_host_ipv6=None,
+            pinned_mode=True,
+        )
+        with self.assertRaises(OSError):
+            await srv.tcp_connect(Socks5AddressType.IPV4, ("127.0.0.1", self.echo_port))
+
+        fwd = UdpForwarder("test", srv, "127.0.0.1")
+        with self.assertRaises(OSError):
+            await fwd.start()
+
+    async def test_udp_unknown_sender_does_not_crash(self):
+        srv = AsyncProxyServer(AsyncSocks5Handler, listen_hosts="127.0.0.1", listen_port=0)
+        fwd = UdpForwarder("test", srv, "127.0.0.1")
+        await fwd.start()
+        try:
+            # Previously threw TypeError: not all arguments converted during string formatting
+            await fwd.on_server_datagram(fwd.server_conn_ipv4, b"stray", ("1.2.3.4", 5353))
+        finally:
+            fwd.close()
+
+
+class TestWpadWebUIAndInstaller(unittest.TestCase):
+    _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def test_wpad_dynamic_host_and_http_pac(self):
+        params = {
+            "proxy_host": "172.20.10.1",
+            "socks_port": 9876,
+            "http_port": 9877,
+            "tailnet_dns_suffixes": ["ts.net"],
+            "tailnet_routes": socks5.parse_tailnet_routes(["192.168.50.0/24"]),
+            "plain_hostnames_via_phone": True,
+        }
+        port = webui.pick_port()
+        wpad = socks5.WpadServer("127.0.0.1", port, lambda: params, peer_filter=lambda ip: ip == "127.0.0.1")
+        wpad.start()
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/wpad.dat" % port, headers={"Host": "172.20.10.1:%d" % port})
+            with self._opener.open(req, timeout=2) as resp:
+                body = resp.read().decode()
+            self.assertIn("SOCKS5 172.20.10.1:9876", body)
+            self.assertIn("192.168.50.0", body)
+
+            req2 = urllib.request.Request("http://127.0.0.1:%d/http.pac" % port, headers={"Host": "192.168.1.9:%d" % port})
+            with self._opener.open(req2, timeout=2) as resp2:
+                body2 = resp2.read().decode()
+            self.assertIn("PROXY 192.168.1.9:9877", body2)
+        finally:
+            wpad.stop()
+
+    def test_webui_security_and_actions(self):
+        port = webui.pick_port()
+        key = os.urandom(16).hex()
+        seen_actions = []
+
+        def on_action(payload):
+            seen_actions.append(payload)
+            if payload.get("action") == "add_home":
+                return {"ok": True, "url": ui.create_profile_url(), "opened": False}
+            return {"ok": True}
+
+        ui = webui.WebUI(port, key, lambda: {"version": VERSION, "ok": True}, on_action)
+        ui.start()
+        try:
+            self.assertTrue(ui.answers())
+            ping = webui.ask_running(port, key, "api/ping")
+            self.assertTrue(ping["ok"])
+
+            # Wrong key -> 404
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._opener.open("http://127.0.0.1:%d/%s/api/ping" % (port, "0" * 32), timeout=2)
+            self.assertEqual(ctx.exception.code, 404)
+            ctx.exception.close()
+
+            # DNS rebinding Host -> 403
+            bad_req = urllib.request.Request(
+                "http://127.0.0.1:%d/%s/api/ping" % (port, key),
+                headers={"Host": "evil.example:%d" % port},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                self._opener.open(bad_req, timeout=2)
+            self.assertEqual(ctx2.exception.code, 403)
+            ctx2.exception.close()
+
+            # Profile download
+            res = webui.ask_running(port, key, "api/action", {"action": "add_home"})
+            self.assertTrue(res["ok"])
+            with self._opener.open(res["url"], timeout=2) as resp:
+                self.assertEqual(resp.headers.get("Content-Type"), home.PROFILE_MIME)
+                prof = plistlib.loads(resp.read())
+                self.assertEqual(prof["PayloadType"], "Configuration")
+        finally:
+            ui.stop()
+
+    def test_apply_settings_preserves_cli_overrides(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_ov_")
+        old = os.environ.get("IOS_SOCKS_HOME")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+        try:
+            cfg = state.normalize_settings(
+                {
+                    "socks_port": 19080,
+                    "http_port": 19081,
+                    "wpad_port": 19082,
+                    "outgoing_routing": "system",
+                    "keepalive": True,
+                }
+            )
+            app = socks5.ProxyApp(cfg, use_ui=False)
+            res = app.apply_settings({"keepalive": False})
+            self.assertTrue(res["ok"])
+            self.assertEqual(app.settings["socks_port"], 19080)
+            self.assertEqual(app.settings["outgoing_routing"], "system")
+            self.assertFalse(app.settings["keepalive"])
+            self.assertTrue(app.urls()["socks"].endswith(":19080"))
+            self.assertEqual(app._pac_params()["socks_port"], 19080)
+            app.keepalive.stop()
+        finally:
+            if old is None:
+                os.environ.pop("IOS_SOCKS_HOME", None)
+            else:
+                os.environ["IOS_SOCKS_HOME"] = old
+            state.remove_tree(tmp)
+
+    def test_install_sh_end_to_end(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_inst_")
+        try:
+            tar_path = os.path.join(tmp, "repo.tar.gz")
+            with tarfile.open(tar_path, "w:gz") as tf:
+                for rel in ("socks5.py", "README.md", "install.sh", "lib", "dns"):
+                    full = os.path.join(ROOT, rel)
+                    if os.path.exists(full):
+                        tf.add(full, arcname="iOS-SOCKS-Server-test/" + rel)
+
+            inst_home = os.path.join(tmp, "home")
+            inst_bin = os.path.join(tmp, "bin")
+            env = dict(os.environ)
+            env["IOS_SOCKS_HOME"] = inst_home
+            env["SOCKS5_BIN_DIR"] = inst_bin
+            env["SOCKS5_TARBALL"] = "file://" + tar_path
+
+            with open(os.path.join(ROOT, "install.sh"), "rb") as f:
+                script = f.read()
+            proc = subprocess.run(
+                ["sh"],
+                input=script,
+                capture_output=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode() + proc.stdout.decode())
+            cmd = os.path.join(inst_bin, "socks5")
+            self.assertTrue(os.path.isfile(cmd))
+            out = subprocess.run([cmd, "--version"], capture_output=True, text=True, env=env, timeout=10)
+            self.assertEqual(out.returncode, 0)
+            self.assertIn(VERSION, out.stdout)
+        finally:
+            state.remove_tree(tmp)
+
+
+if __name__ == "__main__":
+    unittest.main()

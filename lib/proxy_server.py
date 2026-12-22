@@ -1,14 +1,17 @@
-""" General base class for proxies """
+"""General base class for async TCP/UDP proxies with dynamic routing and idle timeouts."""
 
 import asyncio
+import logging
 import random
 import socket
 from asyncio.staggered import staggered_race
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Callable, Sequence, Type, Optional
+from typing import Callable, Optional, Sequence, Type
 
 from . import status
+
+logger = logging.getLogger("proxy")
 
 SocketAddress = tuple[str, int]
 Connection = tuple[asyncio.StreamReader, asyncio.StreamWriter]
@@ -18,14 +21,42 @@ def af_by_address(domain: str) -> int | None:
     try:
         socket.inet_pton(socket.AF_INET, domain)
         return socket.AF_INET
-    except Exception:
+    except OSError:
         pass
 
     try:
         socket.inet_pton(socket.AF_INET6, domain)
         return socket.AF_INET6
-    except Exception:
+    except OSError:
         return None
+
+
+def configure_tcp_socket(writer: asyncio.StreamWriter) -> None:
+    """Enable TCP_NODELAY and SO_KEEPALIVE on an active StreamWriter's socket."""
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        pass
+
+
+async def safe_close_writer(writer: asyncio.StreamWriter | None) -> None:
+    if writer is None:
+        return
+    try:
+        if not writer.is_closing():
+            writer.close()
+        await writer.wait_closed()
+    except OSError:
+        pass
+    except Exception:
+        pass
 
 
 @dataclass
@@ -35,25 +66,60 @@ class GenericAddress:
 
 
 HAPPY_EYEBALLS_DELAY = 0.05  # seconds
-CONNECT_TIMEOUT = 75  # seconds
+CONNECT_TIMEOUT = 75         # seconds
+DEFAULT_IDLE_TIMEOUT = 1800  # seconds
+
+
+class _ActivityTracker:
+    __slots__ = ("last",)
+
+    def __init__(self, now: float) -> None:
+        self.last = now
+
+    def touch(self, now: float) -> None:
+        self.last = now
 
 
 async def forwarder_loop(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     stat_fn: Callable[[int], None],
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+    activity: _ActivityTracker | None = None,
 ) -> None:
+    loop = asyncio.get_running_loop()
+    if activity is None:
+        activity = _ActivityTracker(loop.time())
+    poll = min(float(idle_timeout), 60.0) if (idle_timeout and idle_timeout > 0) else None
+    eof_clean = False
     try:
-        while 1:
-            buf = await reader.read(65536)
+        while True:
+            if poll is not None:
+                try:
+                    buf = await asyncio.wait_for(reader.read(65536), timeout=poll)
+                except asyncio.TimeoutError:
+                    if loop.time() - activity.last >= idle_timeout:
+                        break
+                    continue
+            else:
+                buf = await reader.read(65536)
             if not buf:
+                eof_clean = True
                 break
+            activity.touch(loop.time())
             stat_fn(len(buf))
             writer.write(buf)
             await writer.drain()
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError):
+        pass
     finally:
-        writer.close()
-        await writer.wait_closed()
+        if eof_clean and writer.can_write_eof() and not writer.is_closing():
+            try:
+                writer.write_eof()
+            except OSError:
+                await safe_close_writer(writer)
+        else:
+            await safe_close_writer(writer)
 
 
 # XXX: should make this a more generic address type enum and convert from socks5
@@ -64,13 +130,33 @@ class Socks5AddressType(IntEnum):
 
 
 class CustomSourceAddressResolver:
-    def __init__(self, resolver: "dns.asyncresolver.Resolver", connect_host_ipv4: str | None, connect_host_ipv6: str | None):
-        self.resolver = resolver
+    """Async dnspython resolver bound to a specific source IP without mutating callers."""
+
+    def __init__(
+        self,
+        resolver_or_servers,
+        connect_host_ipv4: str | None,
+        connect_host_ipv6: str | None,
+    ):
+        from dns import asyncresolver
+
+        if isinstance(resolver_or_servers, (list, tuple)):
+            raw_servers = list(resolver_or_servers)
+        else:
+            raw_servers = list(getattr(resolver_or_servers, "nameservers", ()))
+
+        self.resolver = asyncresolver.Resolver(configure=False)
         self.resolver_source: str | None = None
+
         if connect_host_ipv4 is not None or connect_host_ipv6 is not None:
-            resolvers_by_af: dict[int, list[str]] = {socket.AF_INET: [], socket.AF_INET6: []}
-            for ns in self.resolver.nameservers:
-                resolvers_by_af[af_by_address(ns)].append(ns)
+            resolvers_by_af: dict[int, list[str]] = {
+                socket.AF_INET: [],
+                socket.AF_INET6: [],
+            }
+            for ns in raw_servers:
+                af = af_by_address(str(ns))
+                if af in resolvers_by_af:
+                    resolvers_by_af[af].append(str(ns))
 
             if resolvers_by_af[socket.AF_INET] and connect_host_ipv4 is not None:
                 self.resolver_source = connect_host_ipv4
@@ -79,15 +165,20 @@ class CustomSourceAddressResolver:
                 self.resolver_source = connect_host_ipv6
                 self.resolver.nameservers = resolvers_by_af[socket.AF_INET6]
             else:
-                raise Exception("Resolver does not have any suitable nameservers!")
+                raise ValueError("Resolver does not have any suitable nameservers")
+        else:
+            valid = [str(ns) for ns in raw_servers if af_by_address(str(ns)) is not None]
+            if not valid:
+                raise ValueError("Resolver does not have any suitable nameservers")
+            self.resolver.nameservers = valid
 
-    async def resolve_ipv4(self, domain):
+    async def resolve_ipv4(self, domain: str) -> list[str]:
         answer = await self.resolver.resolve(
             domain, "A", source=self.resolver_source
         )
         return [rr.address for rr in answer]
 
-    async def resolve_ipv6(self, domain):
+    async def resolve_ipv6(self, domain: str) -> list[str]:
         answer = await self.resolver.resolve(
             domain, "AAAA", source=self.resolver_source
         )
@@ -95,12 +186,16 @@ class CustomSourceAddressResolver:
 
 
 class DefaultAddressResolver:
-    async def resolve_ipv4(self, addr):
-        info = await asyncio.get_running_loop().getaddrinfo(addr, None, family=socket.AF_INET)
+    async def resolve_ipv4(self, addr: str) -> list[str]:
+        info = await asyncio.get_running_loop().getaddrinfo(
+            addr, None, family=socket.AF_INET
+        )
         return list({item[4][0] for item in info})
 
-    async def resolve_ipv6(self, addr):
-        info = await asyncio.get_running_loop().getaddrinfo(addr, None, family=socket.AF_INET6)
+    async def resolve_ipv6(self, addr: str) -> list[str]:
+        info = await asyncio.get_running_loop().getaddrinfo(
+            addr, None, family=socket.AF_INET6
+        )
         return list({item[4][0] for item in info})
 
 
@@ -120,10 +215,14 @@ class SplitAddressResolver:
     ):
         self.default = default
         self.system = DefaultAddressResolver()
-        self.system_suffixes = [s.strip(".").lower() for s in system_suffixes if s.strip(".")]
+        self.system_suffixes = [
+            s.strip(".").lower() for s in system_suffixes if s.strip(".")
+        ]
         self.plain_hostnames = plain_hostnames
 
-    def _pick(self, domain: str) -> "CustomSourceAddressResolver | DefaultAddressResolver":
+    def _pick(
+        self, domain: str
+    ) -> "CustomSourceAddressResolver | DefaultAddressResolver":
         name = domain.rstrip(".").lower()
         if self.plain_hostnames and "." not in name:
             return self.system
@@ -132,10 +231,10 @@ class SplitAddressResolver:
                 return self.system
         return self.default
 
-    async def resolve_ipv4(self, domain):
+    async def resolve_ipv4(self, domain: str) -> list[str]:
         return await self._pick(domain).resolve_ipv4(domain)
 
-    async def resolve_ipv6(self, domain):
+    async def resolve_ipv6(self, domain: str) -> list[str]:
         return await self._pick(domain).resolve_ipv6(domain)
 
 
@@ -154,25 +253,39 @@ class AsyncProxyHandler:
         if peer_addr is None:
             self.log_tag = "<unknown>"
         elif len(peer_addr) == 2:
-            # IPv4
             self.log_tag = "%s:%s" % peer_addr
         elif len(peer_addr) == 4:
-            # IPv6
             self.log_tag = "[%s]:%s" % peer_addr[:2]
         else:
             self.log_tag = "[%s]" % (peer_addr,)
 
     async def tcp_forward(self, connection: Connection) -> None:
         s_reader, s_writer = connection
-        await asyncio.gather(
-            forwarder_loop(
-                s_reader, self.writer, self.server.traffic_stats.add_inbound
-            ),
-            forwarder_loop(
-                self.reader, s_writer, self.server.traffic_stats.add_outbound
-            ),
-            return_exceptions=True,
-        )
+        configure_tcp_socket(self.writer)
+        configure_tcp_socket(s_writer)
+        activity = _ActivityTracker(asyncio.get_running_loop().time())
+        idle = self.server.idle_timeout
+        try:
+            await asyncio.gather(
+                forwarder_loop(
+                    s_reader,
+                    self.writer,
+                    self.server.traffic_stats.add_inbound,
+                    idle_timeout=idle,
+                    activity=activity,
+                ),
+                forwarder_loop(
+                    self.reader,
+                    s_writer,
+                    self.server.traffic_stats.add_outbound,
+                    idle_timeout=idle,
+                    activity=activity,
+                ),
+                return_exceptions=True,
+            )
+        finally:
+            await safe_close_writer(s_writer)
+            await safe_close_writer(self.writer)
 
     async def handle(self) -> None:
         pass
@@ -185,75 +298,170 @@ class AsyncProxyServer:
         listen_hosts: str | Sequence[str] = ("::", "0.0.0.0"),
         listen_port: int = 9876,
         traffic_stats: status.TrafficStats | None = None,
-        resolver: Optional["dns.asyncresolver.Resolver"] = None,
+        resolver=None,
         connect_host_ipv4: str | None = None,
         connect_host_ipv6: str | None = None,
         system_dns_suffixes: Sequence[str] = (),
         plain_hostnames_via_system_dns: bool = False,
+        idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+        peer_filter: Callable[[str], bool] | None = None,
     ):
         self.handler_class = handler_class
         self.listen_hosts = listen_hosts
         self.listen_port = listen_port
         self.traffic_stats = traffic_stats or status.SimpleTrafficStats()
-        self.resolver: DefaultAddressResolver | CustomSourceAddressResolver | SplitAddressResolver
-        if resolver:
-            self.resolver = CustomSourceAddressResolver(resolver, connect_host_ipv4, connect_host_ipv6)
-            if system_dns_suffixes or plain_hostnames_via_system_dns:
-                self.resolver = SplitAddressResolver(
-                    self.resolver, system_dns_suffixes, plain_hostnames_via_system_dns
-                )
-        else:
-            self.resolver = DefaultAddressResolver()
+        self.idle_timeout = idle_timeout
+        self.peer_filter = peer_filter
+        self._server: asyncio.AbstractServer | None = None
+        self._active_writers: set[asyncio.StreamWriter] = set()
+        self.pinned_mode: bool = False
+        self.resolver: DefaultAddressResolver | CustomSourceAddressResolver | SplitAddressResolver = DefaultAddressResolver()
+        self.connect_host_ipv4: str | None = None
+        self.connect_host_ipv6: str | None = None
+        self.configure_routing(
+            connect_host_ipv4=connect_host_ipv4,
+            connect_host_ipv6=connect_host_ipv6,
+            resolver=resolver,
+            system_dns_suffixes=system_dns_suffixes,
+            plain_hostnames_via_system_dns=plain_hostnames_via_system_dns,
+        )
+
+    def configure_routing(
+        self,
+        *,
+        connect_host_ipv4: str | None,
+        connect_host_ipv6: str | None,
+        resolver=None,
+        system_dns_suffixes: Sequence[str] = (),
+        plain_hostnames_via_system_dns: bool = False,
+        pinned_mode: bool = False,
+    ) -> None:
+        """Update outgoing source addresses and DNS resolver live without restarting."""
+        self.pinned_mode = pinned_mode
         self.connect_host_ipv4 = connect_host_ipv4
         self.connect_host_ipv6 = connect_host_ipv6
+        if resolver:
+            try:
+                base_resolver: DefaultAddressResolver | CustomSourceAddressResolver = (
+                    CustomSourceAddressResolver(resolver, connect_host_ipv4, connect_host_ipv6)
+                )
+            except Exception as e:
+                logger.warning("Custom DNS resolver unavailable (%s); using system DNS", e)
+                base_resolver = DefaultAddressResolver()
+            if system_dns_suffixes or plain_hostnames_via_system_dns:
+                self.resolver = SplitAddressResolver(
+                    base_resolver, system_dns_suffixes, plain_hostnames_via_system_dns
+                )
+            else:
+                self.resolver = base_resolver
+        else:
+            self.resolver = DefaultAddressResolver()
 
-    async def run(self) -> None:
+    async def start(self) -> asyncio.AbstractServer:
+        """Bind and start accepting connections immediately (raises OSError on bind failure)."""
         server = await asyncio.start_server(
             self.client_connected,
             host=self.listen_hosts,
             port=self.listen_port,
             reuse_address=True,
         )
-        await server.serve_forever()
+        self._server = server
+        return server
+
+    async def stop(self, *, close_clients: bool = True, timeout: float = 2.0) -> None:
+        server = self._server
+        self._server = None
+        if close_clients:
+            for w in list(self._active_writers):
+                try:
+                    w.close()
+                except Exception:
+                    pass
+        if server is not None:
+            server.close()
+            if close_clients and hasattr(server, "close_clients"):
+                server.close_clients()
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=timeout)
+            except (asyncio.TimeoutError, OSError):
+                if close_clients and hasattr(server, "abort_clients"):
+                    server.abort_clients()
+
+    async def restart(self) -> asyncio.AbstractServer:
+        """Rebind the listening socket without blocking on existing active clients."""
+        old = self._server
+        self._server = None
+        if old is not None:
+            # Closing the listening server releases the listening socket immediately
+            # without waiting on already-established client connections (Python 3.12+
+            # wait_closed() blocks until all active handlers exit).
+            old.close()
+        return await self.start()
+
+    async def run(self) -> None:
+        server = self._server or await self.start()
+        async with server:
+            await server.serve_forever()
 
     async def client_connected(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        if self.peer_filter is not None:
+            peer = writer.get_extra_info("peername")
+            peer_ip = peer[0] if peer else ""
+            if not peer_ip or not self.peer_filter(peer_ip):
+                logger.warning("Rejected connection from non-local peer %s", peer_ip or "<unknown>")
+                await safe_close_writer(writer)
+                return
+
+        configure_tcp_socket(writer)
         handler = self.handler_class(reader, writer, server=self)
+        self._active_writers.add(writer)
         self.traffic_stats.add_connection()
         try:
             await handler.handle()
         finally:
+            self._active_writers.discard(writer)
             self.traffic_stats.remove_connection()
+            await safe_close_writer(writer)
 
     async def ipv4_connect(self, address: SocketAddress) -> Connection:
+        if self.pinned_mode and self.connect_host_ipv4 is None:
+            raise OSError("Pinned routing active but no IPv4 cellular or VPN source is available")
         local_addr = (
             (self.connect_host_ipv4, 0) if self.connect_host_ipv4 is not None else None
         )
         return await asyncio.wait_for(
-            asyncio.open_connection(address[0], address[1], local_addr=local_addr),
+            asyncio.open_connection(
+                address[0], address[1], local_addr=local_addr, family=socket.AF_INET
+            ),
             timeout=CONNECT_TIMEOUT,
         )
 
     async def ipv6_connect(self, address: SocketAddress) -> Connection:
+        if self.pinned_mode and self.connect_host_ipv6 is None:
+            raise OSError("Pinned routing active but no IPv6 cellular or VPN source is available")
         local_addr = (
             (self.connect_host_ipv6, 0) if self.connect_host_ipv6 is not None else None
         )
         return await asyncio.wait_for(
-            asyncio.open_connection(address[0], address[1], local_addr=local_addr),
+            asyncio.open_connection(
+                address[0], address[1], local_addr=local_addr, family=socket.AF_INET6
+            ),
             timeout=CONNECT_TIMEOUT,
         )
 
     async def tcp_connect(
         self, address_type: int, address: SocketAddress
     ) -> Connection:
+        if self.pinned_mode and self.connect_host_ipv4 is None and self.connect_host_ipv6 is None:
+            raise OSError("Pinned routing active but no cellular or VPN interface is available")
         resolved = await self.resolve_address(address_type, address)
 
         if resolved.ipv4 is not None and resolved.ipv6 is not None:
             ipv6_addr = resolved.ipv6
             ipv4_addr = resolved.ipv4
-            # happy eyeballs
-            result, result_index, exceptions = await staggered_race(
+            result, _, exceptions = await staggered_race(
                 [
                     lambda: self.ipv6_connect(ipv6_addr),
                     lambda: self.ipv4_connect(ipv4_addr),
@@ -268,7 +476,7 @@ class AsyncProxyServer:
         elif resolved.ipv6 is not None:
             return await self.ipv6_connect(resolved.ipv6)
         else:
-            raise Exception("Host %s could not be resolved" % (address,))
+            raise OSError("Host %s could not be resolved" % (address,))
 
     async def dummy_resolve(self):
         raise Exception("address family not supported")
@@ -315,6 +523,8 @@ class AsyncProxyServer:
             result = await self._resolve_domain(address)
         elif address_type == Socks5AddressType.IPV6:
             result = GenericAddress(ipv6=address)
+        else:
+            result = GenericAddress()
 
         if self.connect_host_ipv4 is None and self.connect_host_ipv6 is not None:
             result.ipv4 = None

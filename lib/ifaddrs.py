@@ -1,5 +1,6 @@
 # adapted from https://stackoverflow.com/a/30495952/1204143
 import collections
+import ctypes
 import socket
 from ctypes import (
     CDLL,
@@ -15,30 +16,14 @@ from ctypes import (
     c_ushort,
     c_void_p,
     cast,
-    create_string_buffer,
     memmove,
     memset,
     sizeof,
 )
 
-
-def get_sockaddr(sockaddr_p):
-    if not sockaddr_p:
-        return None
-    sa_len, sa_family = cast(sockaddr_p, POINTER(c_ubyte * 2)).contents
-    if sa_family == socket.AF_INET:
-        sin = copy_zerofill(SockaddrIn(), sockaddr_p, sa_len)
-        buf = create_string_buffer(16 + 1)
-        libc.inet_ntop(sa_family, sin.sin_addr, buf, len(buf))
-        return SocketAddress(sa_family, buf.value.decode())
-    elif sa_family == socket.AF_INET6:
-        sin6 = copy_zerofill(SockaddrIn6(), sockaddr_p, sa_len)
-        buf = create_string_buffer(46 + 1)
-        libc.inet_ntop(sa_family, byref(sin6.sin6_addr), buf, len(buf))
-        return SocketAddress(sa_family, buf.value.decode())
-    else:
-        sa_data = cast(sockaddr_p, POINTER(c_char * sa_len)).contents.raw
-        return SocketAddress(sa_family, sa_data)
+IFF_UP = 0x1
+IFF_LOOPBACK = 0x8
+IFF_RUNNING = 0x40
 
 
 def copy_zerofill(dstobj, srcptr, srclen):
@@ -46,6 +31,23 @@ def copy_zerofill(dstobj, srcptr, srclen):
     memset(addressof(dstobj), 0, dstlen)
     memmove(addressof(dstobj), srcptr, min(dstlen, srclen))
     return dstobj
+
+
+def get_sockaddr(sockaddr_p):
+    if not sockaddr_p:
+        return None
+    sa_len, sa_family = cast(sockaddr_p, POINTER(c_ubyte * 2)).contents
+    if sa_len == 0:
+        return None
+    if sa_family == socket.AF_INET:
+        sin = copy_zerofill(SockaddrIn(), sockaddr_p, sa_len)
+        return SocketAddress(sa_family, socket.inet_ntop(socket.AF_INET, bytes(sin.sin_addr)))
+    elif sa_family == socket.AF_INET6:
+        sin6 = copy_zerofill(SockaddrIn6(), sockaddr_p, sa_len)
+        return SocketAddress(sa_family, socket.inet_ntop(socket.AF_INET6, bytes(sin6.sin6_addr)))
+    else:
+        sa_data = cast(sockaddr_p, POINTER(c_char * sa_len)).contents.raw
+        return SocketAddress(sa_family, sa_data)
 
 
 class SockaddrIn(Structure):
@@ -86,18 +88,26 @@ Ifaddrs._fields_ = [
     ("ifa_data", c_void_p),
 ]
 
-try:
-    libc = CDLL("libSystem.dylib")
-except OSError:
+
+def _load_libc():
+    for candidate in ("/usr/lib/libSystem.B.dylib", "libSystem.dylib", None):
+        try:
+            lib = CDLL(candidate, use_errno=True)
+            if hasattr(lib, "getifaddrs") and hasattr(lib, "freeifaddrs"):
+                return lib
+        except OSError:
+            continue
     from ctypes.util import find_library
 
-    libc = CDLL(find_library("libSystem.dylib"))
+    found = find_library("System") or find_library("c")
+    return CDLL(found, use_errno=True)
+
+
+libc = _load_libc()
 libc.getifaddrs.restype = c_int
 libc.getifaddrs.argtypes = [POINTER(POINTER(Ifaddrs))]
-
-
-def errno():
-    return cast(libc.errno, POINTER(c_int)).contents
+libc.freeifaddrs.restype = None
+libc.freeifaddrs.argtypes = [POINTER(Ifaddrs)]
 
 
 SocketAddress = collections.namedtuple("SocketAddress", "family address")
@@ -106,25 +116,31 @@ Interface = collections.namedtuple("Interface", "name flags addr netmask dstaddr
 
 def get_interfaces():
     ifaddr_p = POINTER(Ifaddrs)()
+    ctypes.set_errno(0)
     ret = libc.getifaddrs(byref(ifaddr_p))
     if ret < 0:
-        raise OSError("getifaddrs failed: errno=%d" % errno())
+        err = ctypes.get_errno()
+        raise OSError(err, "getifaddrs failed (errno=%d)" % err)
 
     interfaces = []
     head = ifaddr_p
-    while ifaddr_p:
-        ifaddr = ifaddr_p.contents
-        interfaces.append(
-            Interface(
-                ifaddr.ifa_name.decode(),
-                ifaddr.ifa_flags,
-                get_sockaddr(ifaddr.ifa_addr),
-                get_sockaddr(ifaddr.ifa_netmask),
-                get_sockaddr(ifaddr.ifa_dstaddr),
+    try:
+        while ifaddr_p:
+            ifaddr = ifaddr_p.contents
+            name = ifaddr.ifa_name.decode("utf-8", "replace") if ifaddr.ifa_name else ""
+            interfaces.append(
+                Interface(
+                    name,
+                    ifaddr.ifa_flags,
+                    get_sockaddr(ifaddr.ifa_addr),
+                    get_sockaddr(ifaddr.ifa_netmask),
+                    get_sockaddr(ifaddr.ifa_dstaddr),
+                )
             )
-        )
-        ifaddr_p = ifaddr_p.contents.ifa_next
-    libc.freeifaddrs(head)
+            ifaddr_p = ifaddr.ifa_next
+    finally:
+        if head:
+            libc.freeifaddrs(head)
     return interfaces
 
 

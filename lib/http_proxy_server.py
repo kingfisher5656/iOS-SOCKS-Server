@@ -12,9 +12,13 @@ from .proxy_server import (
     AsyncProxyServer,
     SocketAddress,
     Socks5AddressType,
+    safe_close_writer,
 )
 
 logger = logging.getLogger("http")
+
+HEADER_TIMEOUT = 30.0
+MAX_HEADER_LINES = 256
 
 
 def split_host_port(authority: str, default_port: int) -> SocketAddress:
@@ -35,42 +39,65 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
         server: "AsyncProxyServer",
     ):
         AsyncProxyHandler.__init__(self, reader, writer, server)
-        # XXX hack: skip BaseHTTPRequestHandler.__init__ since it will automatically
-        # try to call setup/handle/finish
-        # XXX hack: don't set rfile; we'll use an artificial rfile to avoid blocking
+        # Skip BaseHTTPRequestHandler.__init__ since it automatically calls setup/handle/finish.
         self.wfile = writer
 
-    async def handle(self):
-        self.raw_requestline = await self.reader.readline()
-        if not self.raw_requestline:
-            return
-
-        # hack so parse_request won't block
-        headers = bytearray()
-        while True:
-            line = await self.reader.readline()
-            headers += line
-            if line in (b"\r\n", b"\n", b""):
-                break
-        self.rfile = io.BytesIO(headers)
-
-        if not self.parse_request():
-            return
-
-        mname = "do_" + self.command
-        if not hasattr(self, mname):
-            self.send_error(
-                HTTPStatus.NOT_IMPLEMENTED, "Unsupported method (%r)" % self.command
-            )
-            return
-
+    async def handle(self) -> None:
         try:
+            try:
+                self.raw_requestline = await asyncio.wait_for(
+                    self.reader.readline(), timeout=HEADER_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                return
+            if not self.raw_requestline:
+                return
+
+            # Read headers non-blockingly into an in-memory rfile for parse_request().
+            headers = bytearray()
+            lines_read = 0
+            while True:
+                try:
+                    line = await asyncio.wait_for(
+                        self.reader.readline(), timeout=HEADER_TIMEOUT
+                    )
+                except asyncio.TimeoutError:
+                    return
+                headers += line
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                lines_read += 1
+                if lines_read > MAX_HEADER_LINES:
+                    self.request_version = "HTTP/1.1"
+                    self.send_error(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE)
+                    await self.writer.drain()
+                    return
+            self.rfile = io.BytesIO(headers)
+
+            if not self.parse_request():
+                try:
+                    await self.writer.drain()
+                except OSError:
+                    pass
+                return
+
+            mname = "do_" + self.command
+            if not hasattr(self, mname):
+                self.send_error(
+                    HTTPStatus.NOT_IMPLEMENTED, "Unsupported method (%r)" % self.command
+                )
+                await self.writer.drain()
+                return
+
             await getattr(self, mname)()
-            await self.writer.drain()
-        except ConnectionResetError:
+            if not self.writer.is_closing():
+                await self.writer.drain()
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
         except Exception as e:
             logger.error("%s: %s: %s", self.log_tag, type(e).__name__, e)
+        finally:
+            await safe_close_writer(self.writer)
 
     def log_error(self, format, *args):
         logger.error("%s: " + format, self.log_tag, *args)
@@ -78,9 +105,9 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         logger.info("%s: " + format, self.log_tag, *args)
 
-    async def do_CONNECT(self):
+    async def do_CONNECT(self) -> None:
         try:
-            address = split_host_port(self.path, 80)
+            address = split_host_port(self.path, 443)
         except ValueError:
             self.send_error(HTTPStatus.BAD_REQUEST, "bad address %s" % self.path)
             return
@@ -98,11 +125,14 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
 
         self.send_response(200, "Connection established")
         self.end_headers()
+        await self.writer.drain()
         await self.tcp_forward(connection)
 
-    async def do_verb(self):
+    async def do_verb(self) -> None:
         try:
-            (scm, netloc, path, params, query, fragment) = parse.urlparse(self.path, "http")
+            (scm, netloc, path, params, query, fragment) = parse.urlparse(
+                self.path, "http"
+            )
         except ValueError:
             self.send_error(HTTPStatus.BAD_REQUEST, "bad url %s" % self.path)
             return
@@ -139,31 +169,33 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
 
         s_reader, s_writer = connection
         headers = copy.copy(self.headers)
+        del headers["Connection"]
         headers["Connection"] = "close"
         del headers["Proxy-Connection"]
+        target_path = parse.urlunparse(("", "", path or "/", params, query, ""))
         s_writer.write(
             (
                 "%s %s %s\r\n"
                 % (
                     self.command,
-                    parse.urlunparse(("", "", path, params, query, "")),
+                    target_path,
                     self.request_version,
                 )
-            ).encode("utf8")
+            ).encode("utf-8")
         )
         for k, v in headers.items():
-            s_writer.write(("%s: %s\r\n" % (k, v)).encode("utf8"))
+            s_writer.write(("%s: %s\r\n" % (k, v)).encode("utf-8"))
         s_writer.write(b"\r\n")
+        await s_writer.drain()
 
-        # Simple, dumb proxy: don't interpret upstream response, just forward it onto
-        # the client and close the connection at the end.
-        # We don't support Proxy-Connection: keep-alive.
+        # Simple proxy: forward upstream response and close connection at the end.
         await self.tcp_forward(connection)
 
     do_GET = do_verb
     do_HEAD = do_verb
     do_POST = do_verb
     do_PUT = do_verb
+    do_PATCH = do_verb
     do_DELETE = do_verb
     do_OPTIONS = do_verb
 
@@ -177,6 +209,7 @@ if __name__ == "__main__":
         server = AsyncProxyServer(
             AsyncHTTPProxyHandler, listen_port=9877, traffic_stats=stats
         )
+        await server.start()
         asyncio.create_task(server.run())
         await stats.render_forever()
 
