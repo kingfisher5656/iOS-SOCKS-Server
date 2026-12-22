@@ -24,7 +24,7 @@ That's it! The built-in dashboard opens inside a-Shell with:
 - **Start in any order**: start `socks5` *before* or *after* devices join Personal Hotspot, and disconnect/reconnect without restarting
 - **Live settings** saved to `~/Documents/.ios-socks/settings.json` — no editing Python files
 - **Automatic socket recovery** if iOS ever suspends a-Shell during a phone call or interruption
-- **1-click Clash Mi client setup** across **iOS, Android, macOS, Windows, and Linux**: built-in dashboard QR codes and a 1-click `Add to Clash Mi` page served directly from your iPhone at `http://172.20.10.1:8088/clash` (plus live YAML profile at `/clash.yaml`)
+- **1-click Clash Mi client setup** across **iOS, Android, macOS, Windows, and Linux**: built-in dashboard QR codes and a 1-click `Add to Clash Mi` page served directly from your iPhone at `http://172.20.10.1:8088/clash` (plus live YAML profile at `/clash.yaml`) with **proxy-first automatic fallback to direct internet** (when away from the hotspot or when `socks5` is stopped) and built-in `10.7.0.1` loopback for iOS sideloading (BariStore / SideStore / StikDebug)
 - **1-tap Home Screen icon** (via `.mobileconfig` Web Clip in Tools › Add to Home Screen, or a Shortcut)
 
 ### Commands
@@ -86,7 +86,7 @@ If the Tailscale app is on in your phone, tethered devices can reach your tailne
 
 ### Clash Mi — 1-Click Full-Device Setup (iOS, Android, macOS, Windows, Linux)
 
-[Clash Mi](https://github.com/KaringX/clashmi) routes all TCP + UDP/QUIC traffic (including Tailscale MagicDNS & subnet routes) through your iPhone across every OS using one profile:
+[Clash Mi](https://github.com/KaringX/clashmi) routes all TCP + UDP/QUIC traffic (including Tailscale MagicDNS & subnet routes) through your iPhone across every OS using one always-on profile—automatically switching to `DIRECT` whenever the iPhone proxy is not reachable, switching back to `iPhone-SOCKS5` once it is, and keeping `10.7.0.1` loopback enabled for iOS sideloading (BariStore / SideStore / StikDebug) without switching profiles:
 
 1. Connect your client device to your iPhone's Personal Hotspot (or shared Wi-Fi) with `socks5` running.
 2. Either:

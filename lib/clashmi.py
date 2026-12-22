@@ -29,6 +29,9 @@ from typing import Sequence
 PROFILE_NAME = "iPhone-SOCKS5"
 PROXY_NAME = "iPhone-SOCKS5"
 GROUP_NAME = "Proxy"
+AUTO_GROUP_NAME = "Auto"
+LOOPBACK_ADDRESS = "10.7.0.1"
+HEALTH_CHECK_URL = "https://cp.cloudflare.com/generate_204"
 
 
 def _strip_brackets(host: str) -> str:
@@ -124,6 +127,11 @@ def render_yaml(
         if clean_host:
             rules.append("DOMAIN,%s,DIRECT" % clean_host)
 
+    # Keep the iOS sideloading loopback address (BariStore / SideStore / StikDebug)
+    # DIRECT even if a user configures a broad 10.0.0.0/8 Tailscale subnet route.
+    if str(ip_obj) != LOOPBACK_ADDRESS:
+        rules.append("IP-CIDR,%s/32,DIRECT,no-resolve" % LOOPBACK_ADDRESS)
+
     # Tailscale MagicDNS suffixes and configured subnet routes go through the iPhone
     # BEFORE the private LAN DIRECT rules (mirrors make_pac in socks5.py).
     for suffix in tailnet_dns_suffixes:
@@ -175,9 +183,17 @@ def render_yaml(
         "  fake-ip-range: 198.18.0.1/16",
         "  use-hosts: true",
         "  use-system-hosts: true",
+        "  proxy-server-nameserver:",
+        "    - system",
+        '    - "1.1.1.1"',
+        '    - "8.8.8.8"',
+        "  direct-nameserver:",
+        "    - system",
+        '    - "1.1.1.1"',
+        '    - "8.8.8.8"',
         "  nameserver:",
-        '    - "tcp://1.1.1.1#%s"' % PROXY_NAME,
-        '    - "tcp://8.8.8.8#%s"' % PROXY_NAME,
+        '    - "tcp://1.1.1.1#%s"' % GROUP_NAME,
+        '    - "tcp://8.8.8.8#%s"' % GROUP_NAME,
         "  nameserver-policy:",
         '    "+.lan": system',
         '    "+.local": system',
@@ -191,6 +207,8 @@ def render_yaml(
         "  stack: gvisor",
         "  auto-route: true",
         "  auto-detect-interface: true",
+        "  loopback-address:",
+        "    - %s" % LOOPBACK_ADDRESS,
         "  dns-hijack:",
         '    - "any:53"',
         '    - "tcp://any:53"',
@@ -206,8 +224,20 @@ def render_yaml(
         "  - name: %s" % GROUP_NAME,
         "    type: select",
         "    proxies:",
+        "      - %s" % AUTO_GROUP_NAME,
         "      - %s" % PROXY_NAME,
         "      - DIRECT",
+        "  - name: %s" % AUTO_GROUP_NAME,
+        "    type: fallback",
+        "    proxies:",
+        "      - %s" % PROXY_NAME,
+        "      - DIRECT",
+        '    url: "%s"' % HEALTH_CHECK_URL,
+        '    expected-status: "204"',
+        "    interval: 20",
+        "    timeout: 3000",
+        "    max-failed-times: 2",
+        "    lazy: true",
         "",
         "rules:",
     ]
@@ -334,7 +364,7 @@ button.cp {{
     </div>
   </section>
 
-  <p class="note">After clicking <strong>Add to Clash Mi</strong>, tap the save checkmark (<strong>&#10003;</strong>), select <strong>iPhone-SOCKS5</strong>, and press <strong>Connect</strong>. Works with full-device TUN routing, UDP/QUIC, and Tailscale.</p>
+  <p class="note">After clicking <strong>Add to Clash Mi</strong>, tap the save checkmark (<strong>&#10003;</strong>), select <strong>iPhone-SOCKS5</strong>, and press <strong>Connect</strong>. Routes through your iPhone whenever the proxy is reachable, falls back to direct internet when it is not, and includes built-in <code>10.7.0.1</code> loopback for iOS sideloading (BariStore / SideStore / StikDebug).</p>
   <p class="note">On Windows, run Clash Mi as Administrator to enable TUN mode (System Proxy mode works without elevation).</p>
 </main>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>

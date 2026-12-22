@@ -626,9 +626,16 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
             self.assertIn('server: "172.20.10.1"', yaml_body)
             self.assertIn("port: 9876", yaml_body)
             self.assertIn("udp: true", yaml_body)
+            self.assertIn("type: fallback", yaml_body)
+            self.assertIn("loopback-address:\n    - 10.7.0.1", yaml_body)
             self.assertIn("IP-CIDR,172.20.10.1/32,DIRECT,no-resolve", yaml_body)
+            self.assertIn("IP-CIDR,10.7.0.1/32,DIRECT,no-resolve", yaml_body)
             self.assertIn("IP-CIDR,192.168.50.0/24,Proxy,no-resolve", yaml_body)
-            # Tailscale subnet route must precede private LAN DIRECT rule
+            # Loopback bypass must precede Tailscale subnet routes, which must precede private LAN DIRECT rules
+            self.assertLess(
+                yaml_body.index("IP-CIDR,10.7.0.1/32,DIRECT,no-resolve"),
+                yaml_body.index("IP-CIDR,192.168.50.0/24,Proxy,no-resolve"),
+            )
             self.assertLess(
                 yaml_body.index("IP-CIDR,192.168.50.0/24,Proxy,no-resolve"),
                 yaml_body.index("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"),
@@ -678,15 +685,32 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
             "[fd7a:115c:a1e0::1]",
             9876,
             tailnet_dns_suffixes=["ts.net", "bad,suffix\ninjected"],
-            tailnet_routes=["10.20.0.0/16"],
+            tailnet_routes=["10.0.0.0/8"],
         )
         self.assertIn('server: "fd7a:115c:a1e0::1"', y6)
         self.assertIn("IP-CIDR6,fd7a:115c:a1e0::1/128,DIRECT,no-resolve", y6)
+        self.assertIn("IP-CIDR,10.7.0.1/32,DIRECT,no-resolve", y6)
+        self.assertLess(
+            y6.index("IP-CIDR,10.7.0.1/32,DIRECT,no-resolve"),
+            y6.index("IP-CIDR,10.0.0.0/8,Proxy,no-resolve"),
+        )
         self.assertIn("DOMAIN-SUFFIX,ts.net,Proxy", y6)
         self.assertNotIn("injected", y6)
-        self.assertIn('tcp://1.1.1.1#iPhone-SOCKS5', y6)
+        self.assertIn("direct-nameserver:\n    - system", y6)
+        self.assertIn("proxy-server-nameserver:\n    - system", y6)
+        self.assertIn('tcp://1.1.1.1#Proxy', y6)
+        self.assertIn('tcp://8.8.8.8#Proxy', y6)
         self.assertIn("enhanced-mode: fake-ip", y6)
+        self.assertIn("loopback-address:\n    - 10.7.0.1", y6)
+        # Proxy select defaults to Auto fallback (proxy-first -> DIRECT)
+        self.assertIn("  - name: Proxy\n    type: select\n    proxies:\n      - Auto\n      - iPhone-SOCKS5\n      - DIRECT", y6)
+        self.assertIn("  - name: Auto\n    type: fallback\n    proxies:\n      - iPhone-SOCKS5\n      - DIRECT", y6)
+        self.assertIn('url: "https://cp.cloudflare.com/generate_204"', y6)
+        self.assertIn('expected-status: "204"', y6)
         self.assertIn("MATCH,Proxy", y6)
+        # No duplicate 10.7.0.1/32 rule if proxy host itself is 10.7.0.1
+        y_loop = clashmi.render_yaml("10.7.0.1", 9876)
+        self.assertEqual(y_loop.count("IP-CIDR,10.7.0.1/32,DIRECT,no-resolve"), 1)
 
         # QR format bits & SVG output for Clash Mi URLs
         for text in (
