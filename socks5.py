@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Sequence
 
-from lib import VERSION, ashell, awake, exclave, netinfo, state, updater, webui
+from lib import VERSION, ashell, awake, netinfo, state, updater, webui
 from lib.http_proxy_server import AsyncHTTPProxyHandler
 from lib.proxy_server import AsyncProxyServer
 from lib.socks5_server import AsyncSocks5Handler
@@ -256,25 +256,11 @@ class WpadServer:
                     return False
                 return True
 
-            def _render_response(self) -> tuple[bytes, str]:
+            def _build_pac(self) -> bytes:
                 params = wpad.get_pac_params()
                 req_ip = _host_header_ip(self.headers.get("Host") or "")
                 phost = req_ip or params["proxy_host"]
                 path_only = self.path.split("?", 1)[0].lower()
-                accept = (self.headers.get("Accept") or "").lower()
-
-                if path_only in ("/exclave", "/setup") or (path_only == "/" and "text/html" in accept):
-                    page = exclave.render_setup_page(
-                        phost,
-                        params["socks_port"],
-                        params["http_port"],
-                        wpad.port,
-                    )
-                    return page.encode("utf-8"), "text/html; charset=utf-8"
-
-                if path_only in ("/exclave-link", "/exclave.txt"):
-                    return exclave.socks_uri(phost, params["socks_port"]).encode("utf-8"), "text/plain; charset=utf-8"
-
                 if path_only in ("/http.pac", "/proxy.pac"):
                     text = make_pac(
                         phost,
@@ -293,16 +279,16 @@ class WpadServer:
                         plain_hostnames_via_phone=params["plain_hostnames_via_phone"],
                         mode="socks",
                     )
-                return text.encode("utf-8"), "application/x-ns-proxy-autoconfig"
+                return text.encode("utf-8")
 
             def do_HEAD(self):
                 if not self._check_peer():
                     return
-                body, ctype = self._render_response()
+                pac = self._build_pac()
                 try:
                     self.send_response(200)
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Content-Type", "application/x-ns-proxy-autoconfig")
+                    self.send_header("Content-Length", str(len(pac)))
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                 except OSError:
@@ -311,14 +297,14 @@ class WpadServer:
             def do_GET(self):
                 if not self._check_peer():
                     return
-                body, ctype = self._render_response()
+                pac = self._build_pac()
                 try:
                     self.send_response(200)
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Content-Type", "application/x-ns-proxy-autoconfig")
+                    self.send_header("Content-Length", str(len(pac)))
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
-                    self.wfile.write(body)
+                    self.wfile.write(pac)
                 except OSError:
                     pass
 
@@ -572,8 +558,6 @@ class ProxyApp:
             "http_pac": "http://%s:%d/http.pac" % (host, wp),
             "socks": "%s:%d" % (host, sp),
             "http": "%s:%d" % (host, hp),
-            "exclave": exclave.socks_uri(host, sp),
-            "exclave_page": exclave.setup_url(host, wp),
             "dashboard": self.webui.url(),
         }
 
@@ -603,7 +587,6 @@ class ProxyApp:
         lines.append("PAC URL:            %s" % u["pac"])
         lines.append("SOCKS Address:      %s" % u["socks"])
         lines.append("HTTP Proxy Address: %s" % u["http"])
-        lines.append("Android Exclave:    %s" % u["exclave_page"])
         return "\n".join(lines) + "\n"
 
     def api_state(self) -> dict[str, Any]:

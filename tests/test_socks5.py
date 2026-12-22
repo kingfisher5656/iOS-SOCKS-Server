@@ -22,7 +22,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import socks5
-from lib import VERSION, ashell, awake, exclave, home, ifaddrs, netinfo, qr, state, status, updater, validate, webui
+from lib import VERSION, ashell, awake, home, ifaddrs, netinfo, state, status, updater, validate, webui
 from lib.http_proxy_server import AsyncHTTPProxyHandler
 from lib.proxy_server import AsyncProxyServer, CustomSourceAddressResolver, SplitAddressResolver
 from lib.socks5_server import AsyncSocks5Handler, SOCKS_VERSION, Socks5AddressType, UdpForwarder
@@ -566,42 +566,8 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
             with self._opener.open(req2, timeout=2) as resp2:
                 body2 = resp2.read().decode()
             self.assertIn("PROXY 192.168.1.9:9877", body2)
-
-            # Exclave 1-tap setup page & plain link
-            req3 = urllib.request.Request("http://127.0.0.1:%d/exclave" % port, headers={"Host": "172.20.10.1:%d" % port})
-            with self._opener.open(req3, timeout=2) as resp3:
-                self.assertIn("text/html", resp3.headers.get("Content-Type", ""))
-                body3 = resp3.read().decode()
-            self.assertIn('href="socks://172.20.10.1:9876#iPhone-SOCKS5"', body3)
-
-            req4 = urllib.request.Request("http://127.0.0.1:%d/exclave-link" % port, headers={"Host": "172.20.10.1:%d" % port})
-            with self._opener.open(req4, timeout=2) as resp4:
-                self.assertEqual(resp4.read().decode().strip(), "socks://172.20.10.1:9876#iPhone-SOCKS5")
-
-            # Root "/" serves HTML to browsers and PAC to non-HTML clients
-            req5 = urllib.request.Request(
-                "http://127.0.0.1:%d/" % port,
-                headers={"Host": "172.20.10.1:%d" % port, "Accept": "text/html,application/xhtml+xml"},
-            )
-            with self._opener.open(req5, timeout=2) as resp5:
-                self.assertIn("text/html", resp5.headers.get("Content-Type", ""))
-                self.assertIn("Add to Exclave", resp5.read().decode())
         finally:
             wpad.stop()
-
-    def test_qr_and_exclave_uri_formatting(self):
-        self.assertEqual(exclave.socks_uri("172.20.10.1", 9876), "socks://172.20.10.1:9876#iPhone-SOCKS5")
-        self.assertEqual(exclave.socks_uri("fd7a:115c:a1e0::1", 9876, "My Phone"), "socks://[fd7a:115c:a1e0::1]:9876#My-Phone")
-        for text in ("socks://172.20.10.1:9876#iPhone-SOCKS5", "http://172.20.10.1:8088/exclave"):
-            g = qr.make_matrix(text)
-            n = len(g)
-            first = g[8][:6] + g[8][7:9] + [g[r][8] for r in (7, 5, 4, 3, 2, 1, 0)]
-            second = [g[n - 1 - i][8] for i in range(7)] + g[8][-8:]
-            self.assertEqual(first, second)
-        svg = qr.to_svg("socks://172.20.10.1:9876#iPhone-SOCKS5")
-        self.assertTrue(svg.startswith("<svg "))
-        self.assertIn("</svg>", svg)
-        self.assertIn("<path ", svg)
 
     def test_webui_security_and_actions(self):
         port = webui.pick_port()
@@ -614,19 +580,7 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
                 return {"ok": True, "url": ui.create_profile_url(), "opened": False}
             return {"ok": True}
 
-        ui = webui.WebUI(
-            port,
-            key,
-            lambda: {
-                "version": VERSION,
-                "ok": True,
-                "urls": {
-                    "exclave": "socks://172.20.10.1:9876#iPhone-SOCKS5",
-                    "exclave_page": "http://172.20.10.1:8088/exclave",
-                },
-            },
-            on_action,
-        )
+        ui = webui.WebUI(port, key, lambda: {"version": VERSION, "ok": True}, on_action)
         ui.start()
         try:
             self.assertTrue(ui.answers())
@@ -656,12 +610,6 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
                 self.assertEqual(resp.headers.get("Content-Type"), home.PROFILE_MIME)
                 prof = plistlib.loads(resp.read())
                 self.assertEqual(prof["PayloadType"], "Configuration")
-
-            # Exclave SVG QR endpoints
-            for kind in ("exclave", "page"):
-                with self._opener.open("http://127.0.0.1:%d/%s/api/qr?kind=%s" % (port, key, kind), timeout=2) as qr_resp:
-                    self.assertIn("image/svg+xml", qr_resp.headers.get("Content-Type", ""))
-                    self.assertIn("<svg ", qr_resp.read().decode())
         finally:
             ui.stop()
 
