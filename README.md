@@ -12,15 +12,15 @@ Inspired by [BariStore](https://github.com/barismd/BariStore)'s a-Shell architec
 2. Open a-Shell and paste this single line:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/tailscale-support/install.sh | sh
+   curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/socks5-gui/install.sh | sh
    ```
 
-3. Type `socks5` and press Return.
+3. Type `socks5-gui` and press Return.
 
 That's it! The built-in dashboard opens inside a-Shell with:
 - **1-tap Copy** for PAC URL, SOCKS5, and HTTP Proxy addresses
 - **Silent-audio background keepalive** (mixed with other apps, no Now Playing hijacking) so you can switch apps or lock your screen while tethered devices stay connected
-- **Start in any order**: start `socks5` *before* or *after* devices join Personal Hotspot, and disconnect/reconnect without restarting
+- **Start in any order**: start `socks5-gui` *before* or *after* devices join Personal Hotspot, and disconnect/reconnect without restarting
 - **Live settings** saved to `~/Documents/.ios-socks/settings.json` — no editing Python files
 - **Automatic socket recovery** if iOS ever suspends a-Shell during a phone call or interruption
 - **1-tap Home Screen icon** (via `.mobileconfig` Web Clip in Tools › Add to Home Screen, or a Shortcut)
@@ -29,19 +29,19 @@ That's it! The built-in dashboard opens inside a-Shell with:
 
 | Command | Description |
 |---|---|
-| `socks5` | Start the proxy and open the built-in dashboard (or reopen it if already running). |
-| `socks5 --cli` | Run in terminal-only mode without opening the in-app browser. |
-| `socks5 status` | Show status, addresses, and live traffic of the running proxy. |
-| `socks5 stop` | Cleanly stop the running proxy and release background audio. |
-| `socks5 update` | Self-update from GitHub (validates before replacing; add `--force` to reinstall). |
-| `socks5 --no-keepalive` | Run without silent-audio background keepalive. |
-| `socks5 --routing auto\|system\|pinned` | Override outgoing routing mode for this run. |
-| `socks5 --allow-all` | Listen on all interfaces without the local-client allowlist. |
+| `socks5-gui` | Start the proxy and open the built-in dashboard (or reopen it if already running). |
+| `socks5-gui --cli` | Run in terminal-only mode without opening the in-app browser. |
+| `socks5-gui status` | Show status, addresses, and live traffic of the running proxy. |
+| `socks5-gui stop` | Cleanly stop the running proxy and release background audio. |
+| `socks5-gui update` | Self-update from GitHub (validates before replacing; add `--force` to reinstall). |
+| `socks5-gui --no-keepalive` | Run without silent-audio background keepalive. |
+| `socks5-gui --routing auto\|system\|pinned` | Override outgoing routing mode for this run. |
+| `socks5-gui --allow-all` | Listen on all interfaces without the local-client allowlist. |
 
 ### 1-Tap Home Screen Launch
 
-- **Profile (no Shortcut needed):** In the running dashboard, tap **Tools › Add to Home Screen › Install**, tap Allow in Safari, then **Settings › Profile Downloaded › Install**. Tapping the Home Screen icon launches a-Shell and runs `socks5` directly.
-- **Shortcuts app:** Create a Shortcut with a-Shell's **Execute Command** action (`socks5`, Show More › Open the app: **Yes**), then **ⓘ › Add to Home Screen**.
+- **Profile (no Shortcut needed):** In the running dashboard, tap **Tools › Add to Home Screen › Install**, tap Allow in Safari, then **Settings › Profile Downloaded › Install**. Tapping the Home Screen icon launches a-Shell and runs `socks5-gui` directly.
+- **Shortcuts app:** Create a Shortcut with a-Shell's **Execute Command** action (`socks5-gui`, Show More › Open the app: **Yes**), then **ⓘ › Add to Home Screen**.
 
 ---
 
@@ -57,7 +57,7 @@ That's it! The built-in dashboard opens inside a-Shell with:
 
 Everything works out of the box with zero edits. You can change settings live in the dashboard, via CLI flags, or in the configuration block at the top of `socks5.py`:
 
-- **Personal Hotspot (simplest, Tailscale works):** Turn on Personal Hotspot and run `socks5` (before or after connecting clients). `OUTGOING_ROUTING = "auto"` automatically chooses `"system"` routing so iOS routes each connection normally—cellular for the Internet, Tailscale for your tailnet.
+- **Personal Hotspot (simplest, Tailscale works):** Turn on Personal Hotspot and run `socks5-gui` (before or after connecting clients). `OUTGOING_ROUTING = "auto"` automatically chooses `"system"` routing so iOS routes each connection normally—cellular for the Internet, Tailscale for your tailnet.
 - **Shared Wi-Fi / Ad-Hoc Wi-Fi fake-tethering:** Connect your phone and client devices to the same Wi-Fi network. `OUTGOING_ROUTING = "auto"` automatically chooses `"pinned"` mode, binding outgoing connections and DNS to cellular (`pdp_ip*`)—or to a full-tunnel phone VPN when `USE_PHONE_VPN = True`—even though Wi-Fi has priority.
 - **Access control (`LISTEN_HOST = "auto"`):** Listens on `0.0.0.0` so Hotspot clients can connect before or after startup and survive Hotspot reconnects, while strictly allowing only local Hotspot (`172.20.10.0/24`), active Wi-Fi LAN subnets, link-local, and loopback peers. Connections arriving from Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) or the Internet are automatically rejected unless `--allow-all` / `LISTEN_HOST = "0.0.0.0"` is explicitly set.
 

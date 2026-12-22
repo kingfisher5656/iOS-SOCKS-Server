@@ -331,7 +331,7 @@ main.hidden { display: none; }
 
 <div class="closed-view" id="closed">
   <h2>Proxy Stopped</h2>
-  <p class="sub">Run <code>socks5</code> in a-Shell to start it again.</p>
+  <p class="sub">Run <code>socks5-gui</code> in a-Shell to start it again.</p>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -435,7 +435,7 @@ async function checkUpdate() {
     try {
       const res = await postAction({action: 'update'});
       if (res.ok) {
-        sub.textContent = res.message || 'Updated! Restart socks5 to use the new version.';
+        sub.textContent = res.message || 'Updated! Restart socks5-gui to use the new version.';
         showToast(res.message || 'Updated');
         pendingUpdate = false;
         btn.textContent = 'Done';
