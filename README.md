@@ -23,6 +23,7 @@ That's it! The built-in dashboard opens inside a-Shell with:
 - **Start in any order**: start `socks5` *before* or *after* devices join Personal Hotspot, and disconnect/reconnect without restarting
 - **Live settings** saved to `~/Documents/.ios-socks/settings.json` — no editing Python files
 - **Automatic socket recovery** if iOS ever suspends a-Shell during a phone call or interruption
+- **1-tap Android Exclave import**: built-in QR code (scan directly in Exclave or with Android Camera) plus a 1-tap `Add to Exclave` page served directly from your iPhone at `http://172.20.10.1:8088/exclave`
 - **1-tap Home Screen icon** (via `.mobileconfig` Web Clip in Tools › Add to Home Screen, or a Shortcut)
 
 ### Commands
@@ -87,7 +88,13 @@ Point your tethered devices at the **PAC URL** (recommended), **SOCKS5 Address**
 - **macOS:** System Settings › Network › Wi-Fi › **Details… › Proxies** › enable **Automatic Proxy Configuration** (PAC URL) or **SOCKS Proxy** (`172.20.10.1:9876`).
   - For an ad-hoc (computer-to-computer) Wi-Fi network: under TCP/IP copy the `169.254.y.z` address, switch Configure IPv4 to Manually, set IPv4 Address and Router to `169.254.y.z` with Subnet Mask `255.255.0.0`, and add `169.254.y.z` under DNS.
 - **Windows / Linux:** Configure the system proxy with the PAC URL (`http://172.20.10.1:8088/wpad.dat`), or configure SOCKS5 (`172.20.10.1:9876`) / HTTP (`172.20.10.1:9877`). An HTTP-only PAC is also served at `http://172.20.10.1:8088/http.pac`.
-- **Android:** Settings › Wi-Fi › network › Advanced › Proxy: **Manual** › enter the **HTTP Proxy** host and port (`172.20.10.1` and `9877`), as Android's system proxy has limited SOCKS5 support.
+- **Android (Exclave — 1-Tap Recommended):**
+  1. Connect your Android device to your iPhone's Personal Hotspot (or shared Wi-Fi) with `socks5` running.
+  2. Either:
+     - **Scan QR directly in Exclave:** Open Exclave › **`+`** › **Scan QR Code** › scan the QR shown in the iPhone dashboard (`socks://172.20.10.1:9876#iPhone-SOCKS5`), **or**
+     - **1-Tap Browser Button:** Open `http://172.20.10.1:8088/exclave` on Android (or switch the dashboard QR to **Camera (1-Tap Page)** and scan with the Android Camera) and tap **Add to Exclave (1-Tap)** › **OK**.
+  3. Select the imported `iPhone-SOCKS5` profile in Exclave and connect (routes all Android apps through the proxy, including Tailscale).
+- **Android (System Wi-Fi Proxy — No App):** Settings › Wi-Fi › network › Advanced › Proxy: **Manual** › enter the **HTTP Proxy** host and port (`172.20.10.1` and `9877`), as Android's system proxy has limited SOCKS5 support.
 
 ---
 

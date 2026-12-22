@@ -18,11 +18,12 @@ import socket
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import VERSION, ashell, home
+from . import VERSION, ashell, home, qr
 
 logger = logging.getLogger("webui")
 
@@ -167,6 +168,13 @@ button.danger { background: var(--bad-bg); color: var(--bad); width: 100%; paddi
   display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
   background: var(--chip); padding: 3px; border-radius: 10px; width: 100%;
 }
+.seg.two { grid-template-columns: repeat(2, 1fr); }
+.qr-wrap { display: flex; flex-direction: column; align-items: center; padding: 14px; gap: 10px; }
+.qr-box {
+  width: 196px; height: 196px; padding: 8px; border-radius: 14px; background: #FFFFFF;
+  border: 1px solid var(--line); display: flex; align-items: center; justify-content: center;
+}
+.qr-box img { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
 .seg button {
   background: transparent; color: var(--muted); padding: 7px 6px;
   border-radius: 8px; font-size: 13.5px; font-weight: 600;
@@ -252,6 +260,32 @@ main.hidden { display: none; }
     </div>
   </section>
   <p class="hint" id="net-hint">Start anytime—before or after connecting devices to Personal Hotspot.</p>
+
+  <div class="sec">Android Exclave (1-Tap Import)</div>
+  <section class="card">
+    <div class="qr-wrap">
+      <div class="seg two" role="group" aria-label="Exclave QR Mode">
+        <button type="button" id="qr-exclave" class="on" onclick="setQrMode('exclave')">Scan in Exclave</button>
+        <button type="button" id="qr-page" onclick="setQrMode('page')">Camera (1-Tap Page)</button>
+      </div>
+      <div class="qr-box"><img id="qr-img" alt="Exclave QR Code" src="api/qr?kind=exclave"></div>
+      <div class="sub" id="qr-hint" style="text-align:center">In Exclave tap + › Scan QR Code to import the SOCKS5 profile in one scan.</div>
+    </div>
+    <div class="row">
+      <div class="row-col">
+        <div class="label">Exclave Profile Link</div>
+        <code class="addr" id="exclave-uri">--</code>
+      </div>
+      <button type="button" onclick="copyText('exclave-uri')">Copy</button>
+    </div>
+    <div class="row">
+      <div class="row-col">
+        <div class="label">1-Tap Setup Page (on Android)</div>
+        <code class="addr" id="exclave-page">--</code>
+      </div>
+      <button type="button" onclick="copyText('exclave-page')">Copy</button>
+    </div>
+  </section>
 
   <div class="sec">Live Traffic</div>
   <section class="card">
@@ -342,6 +376,19 @@ let failCount = 0;
 let stopped = false;
 let routesDirty = false;
 let pendingUpdate = false;
+let qrMode = 'exclave';
+let lastQrKey = '';
+
+function setQrMode(mode) {
+  qrMode = mode;
+  document.getElementById('qr-exclave').classList.toggle('on', mode === 'exclave');
+  document.getElementById('qr-page').classList.toggle('on', mode === 'page');
+  document.getElementById('qr-hint').textContent = mode === 'exclave'
+    ? 'In Exclave tap + › Scan QR Code to import the SOCKS5 profile in one scan.'
+    : 'Scan with Android Camera (or visit URL) and tap Add to Exclave.';
+  lastQrKey = '';
+  poll();
+}
 
 const routesInput = document.getElementById('opt-routes');
 routesInput.addEventListener('input', () => { routesDirty = true; });
@@ -536,6 +583,14 @@ function render(s) {
   document.getElementById('pac-url').textContent = s.urls.pac;
   document.getElementById('socks-addr').textContent = s.urls.socks;
   document.getElementById('http-addr').textContent = s.urls.http;
+  document.getElementById('exclave-uri').textContent = s.urls.exclave || '--';
+  document.getElementById('exclave-page').textContent = s.urls.exclave_page || '--';
+  const targetQr = qrMode === 'page' ? (s.urls.exclave_page || '') : (s.urls.exclave || '');
+  const qrKey = qrMode + '|' + targetQr;
+  if (targetQr && qrKey !== lastQrKey) {
+    lastQrKey = qrKey;
+    document.getElementById('qr-img').src = 'api/qr?kind=' + encodeURIComponent(qrMode) + '&v=' + encodeURIComponent(targetQr);
+  }
 
   let hint = s.network.routing_label + ' · DNS: ' + (s.network.use_system_dns ? 'iOS system' : 'cellular custom');
   if (s.network.recoveries > 0) hint += ' · ' + s.network.recoveries + ' socket recoveries';
@@ -697,8 +752,8 @@ class WebUI:
                 if not slash:
                     self._send(301, extra=[("Location", "/%s/" % ui.key)])
                     return None
-                route, _, _ = ("/" + route).partition("?")
-                return route
+                route, _, query = ("/" + route).partition("?")
+                return route, query
 
             def do_GET(self):
                 if self.path.startswith("/profile/") and self._check_host():
@@ -716,9 +771,10 @@ class WebUI:
                     )
                     return
 
-                route = self._route()
-                if route is None:
+                routed = self._route()
+                if routed is None:
                     return
+                route, query = routed
                 if route == "/":
                     self._send(200, DASHBOARD_HTML, "text/html; charset=utf-8")
                 elif route == "/api/ping":
@@ -729,13 +785,24 @@ class WebUI:
                     )
                 elif route == "/api/state":
                     self._send(200, json.dumps(ui.get_state()), "application/json")
+                elif route == "/api/qr":
+                    q = urllib.parse.parse_qs(query)
+                    kind = (q.get("kind") or ["exclave"])[0]
+                    st = ui.get_state()
+                    urls = st.get("urls") or {}
+                    target = urls.get("exclave_page") if kind == "page" else urls.get("exclave")
+                    if not target:
+                        self._send(404)
+                        return
+                    self._send(200, qr.to_svg(target), "image/svg+xml; charset=utf-8")
                 else:
                     self._send(404)
 
             def do_POST(self):
-                route = self._route()
-                if route is None:
+                routed = self._route()
+                if routed is None:
                     return
+                route, _ = routed
                 if route != "/api/action":
                     self._send(404)
                     return
