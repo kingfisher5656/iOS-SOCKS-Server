@@ -6,15 +6,9 @@ A lightweight HTTP/SOCKS5/WPAD tethering proxy for **a-Shell** and **a-Shell min
 
 # Quick Install
 
-<br>
-
 ## Tethering Host (iPhone)
 
-<br>
-
 ### 1. Install [a-Shell](https://apps.apple.com/app/id1473805438) or [a-Shell mini](https://apps.apple.com/app/id1543537943) from the App Store
-
-<br>
 
 ### 2. Open a-Shell, copy and paste this line, and press Enter
 
@@ -22,39 +16,24 @@ A lightweight HTTP/SOCKS5/WPAD tethering proxy for **a-Shell** and **a-Shell min
 curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/socks5-gui/install.sh | sh
 ```
 
-<br>
-
 ### 3. Add the Shortcut for your app
 
 #### • a-Shell: [Add a-Shell Shortcut](https://www.icloud.com/shortcuts/416f29bed9e04221a324bd4e56fa2f7f)
 
 #### • a-Shell mini: [Add a-Shell mini Shortcut](https://www.icloud.com/shortcuts/7f6c0d26b85d4e9c90be1032f12da9d5)
-
-<br>
-
 ---
 
 <br>
 
 ## Tethering Client
 
-<br>
-
 ### 1. Install [Clash Mi](https://github.com/KaringX/clashmi/releases) (GitHub Releases)
-
-<br>
 
 ### 2. Click this button and add the profile to Clash Mi
 
-<br>
-
 [![Import Clash Mi Profile](https://img.shields.io/badge/Import_Clash_Mi_Profile-15337F?style=for-the-badge)](https://kingfisher5656.github.io/iOS-SOCKS-Server/clash.html)
 
-<br>
-
 ### 3. Turn on Clash Mi VPN
-
-<br>
 
 ---
 
@@ -62,23 +41,15 @@ curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/soc
 
 # How to Use
 
-<br>
-
 ## Connecting
 
-<br>
-
 ### 1. Run the shortcut on your host iPhone
-
-<br>
 
 ### 2. Connect to your iPhone hotspot on a client device with Clash Mi turned on
 
 <br>
 
 ## Disconnecting
-
-<br>
 
 ### 1. Turn off tethering (Personal Hotspot) on your iPhone
 
