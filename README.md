@@ -88,10 +88,13 @@ If the Tailscale app is on in your phone, tethered devices can reach your tailne
 
 [Clash Mi](https://github.com/KaringX/clashmi) routes all TCP + UDP/QUIC traffic (including Tailscale MagicDNS & subnet routes) through your iPhone across every OS using one always-on profile—automatically switching to `DIRECT` whenever the iPhone proxy is not reachable, switching back to `iPhone-SOCKS5` once it is, and keeping `10.7.0.1` loopback enabled for iOS sideloading (BariStore / SideStore / StikDebug) without switching profiles:
 
+[![Add to Clash Mi (1-Click Fallback)](https://img.shields.io/badge/Clash_Mi-1--Click_Import_(Fallback)-15337F?style=for-the-badge)](https://kingfisher5656.github.io/iOS-SOCKS-Server/clash.html)
+
 1. Connect your client device to your iPhone's Personal Hotspot (or shared Wi-Fi) with `socks5` running.
 2. Either:
-   - **1-Click Setup Page (any OS):** Open `http://172.20.10.1:8088/clash` (or scan the **1-Click Page (Camera)** QR in the iPhone dashboard) and click **Add to Clash Mi (1-Click)**, **or**
-   - **Scan inside Clash Mi:** Switch the dashboard QR to **Scan in Clash Mi**, then in Clash Mi tap **`+`** › **Scan QR Code** (imports `http://172.20.10.1:8088/clash.yaml` directly).
+   - **1-Click Setup Page (any OS):** Open `http://172.20.10.1:8088/clash` (or scan the **1-Click Page (Camera)** QR in the iPhone dashboard) and click **Add to Clash Mi (1-Click)**,
+   - **Scan inside Clash Mi:** Switch the dashboard QR to **Scan in Clash Mi**, then in Clash Mi tap **`+`** › **Scan QR Code** (imports `http://172.20.10.1:8088/clash.yaml` directly), **or**
+   - **HTTPS Fallback (can't reach `172.20.10.1:8088` or setting up before joining Hotspot):** Click the button above (or open the [1-Click Fallback Import Page](https://kingfisher5656.github.io/iOS-SOCKS-Server/clash.html)) to import the default `172.20.10.1:9876` Personal Hotspot profile over HTTPS. *(Shared Wi-Fi, custom ports, and custom Tailscale subnet routes still use the live iPhone page.)*
 3. Tap the save checkmark (**✓**), select **iPhone-SOCKS5**, and press **Connect**.
    - On Windows, run Clash Mi as Administrator for full-device TUN mode (System Proxy mode works without elevation).
 

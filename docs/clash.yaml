@@ -1,0 +1,83 @@
+# iOS-SOCKS-Server profile for Clash Mi (Mihomo)
+mixed-port: 7890
+allow-lan: false
+mode: rule
+ipv6: true
+
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  use-hosts: true
+  use-system-hosts: true
+  proxy-server-nameserver:
+    - system
+    - "1.1.1.1"
+    - "8.8.8.8"
+  direct-nameserver:
+    - system
+    - "1.1.1.1"
+    - "8.8.8.8"
+  nameserver:
+    - "tcp://1.1.1.1#Proxy"
+    - "tcp://8.8.8.8#Proxy"
+  nameserver-policy:
+    "+.lan": system
+    "+.local": system
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "localhost"
+
+tun:
+  enable: true
+  stack: gvisor
+  auto-route: true
+  auto-detect-interface: true
+  loopback-address:
+    - 10.7.0.1
+  dns-hijack:
+    - "any:53"
+    - "tcp://any:53"
+
+proxies:
+  - name: iPhone-SOCKS5
+    type: socks5
+    server: "172.20.10.1"
+    port: 9876
+    udp: true
+
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - Auto
+      - iPhone-SOCKS5
+      - DIRECT
+  - name: Auto
+    type: fallback
+    proxies:
+      - iPhone-SOCKS5
+      - DIRECT
+    url: "https://cp.cloudflare.com/generate_204"
+    expected-status: "204"
+    interval: 20
+    timeout: 3000
+    max-failed-times: 2
+    lazy: true
+
+rules:
+  - IP-CIDR,172.20.10.1/32,DIRECT,no-resolve
+  - IP-CIDR,10.7.0.1/32,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,ts.net,Proxy
+  - DOMAIN-SUFFIX,beta.tailscale.net,Proxy
+  - DOMAIN,localhost,DIRECT
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
+  - MATCH,Proxy

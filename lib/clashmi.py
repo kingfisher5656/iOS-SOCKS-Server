@@ -71,6 +71,23 @@ def setup_url(host: str, wpad_port: int) -> str:
     return "http://%s:%d/clash" % (_format_url_host(host), wpad_port)
 
 
+def install_uri_for_url(
+    url: str,
+    name: str = PROFILE_NAME,
+    *,
+    overwrite: bool = False,
+) -> str:
+    """Build a `clashmi://install-config` deep link for an explicit profile URL."""
+    params = {
+        "url": url,
+        "name": _clean_name(name),
+        "overwrite": "true" if overwrite else "false",
+    }
+    return "clashmi://install-config?" + urllib.parse.urlencode(
+        params, quote_via=urllib.parse.quote
+    )
+
+
 def install_uri(
     host: str,
     wpad_port: int,
@@ -79,13 +96,10 @@ def install_uri(
     overwrite: bool = False,
 ) -> str:
     """Build a `clashmi://install-config` deep link for 1-click import."""
-    params = {
-        "url": profile_url(host, wpad_port),
-        "name": _clean_name(name),
-        "overwrite": "true" if overwrite else "false",
-    }
-    return "clashmi://install-config?" + urllib.parse.urlencode(
-        params, quote_via=urllib.parse.quote
+    return install_uri_for_url(
+        profile_url(host, wpad_port),
+        name,
+        overwrite=overwrite,
     )
 
 

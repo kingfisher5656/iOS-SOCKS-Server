@@ -727,6 +727,31 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
         self.assertIn("</svg>", svg)
         self.assertIn("<path ", svg)
 
+    def test_github_pages_clashmi_fallback_in_sync(self):
+        docs_dir = os.path.join(ROOT, "docs")
+        self.assertTrue(os.path.isfile(os.path.join(docs_dir, ".nojekyll")))
+        self.assertTrue(os.path.isfile(os.path.join(docs_dir, "index.html")))
+
+        yaml_path = os.path.join(docs_dir, "clash.yaml")
+        with open(yaml_path, "r", encoding="utf-8") as f:
+            static_yaml = f.read()
+        self.assertEqual(static_yaml, clashmi.render_yaml("172.20.10.1", 9876))
+
+        pages_base = "https://kingfisher5656.github.io/iOS-SOCKS-Server"
+        expected_yaml_url = pages_base + "/clash.yaml"
+        expected_deep = clashmi.install_uri_for_url(expected_yaml_url)
+
+        html_path = os.path.join(docs_dir, "clash.html")
+        with open(html_path, "r", encoding="utf-8") as f:
+            page_html = f.read()
+        self.assertIn('href="%s"' % expected_deep.replace("&", "&amp;"), page_html)
+        self.assertIn(expected_yaml_url, page_html)
+        self.assertIn('href="./clash.yaml"', page_html)
+
+        with open(os.path.join(ROOT, "README.md"), "r", encoding="utf-8") as f:
+            readme = f.read()
+        self.assertIn(pages_base + "/clash.html", readme)
+
     def test_webui_security_and_actions(self):
         port = webui.pick_port()
         key = os.urandom(16).hex()
