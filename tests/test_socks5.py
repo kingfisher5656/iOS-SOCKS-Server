@@ -705,8 +705,12 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
         # Proxy select defaults to Auto fallback (proxy-first -> DIRECT)
         self.assertIn("  - name: Proxy\n    type: select\n    proxies:\n      - Auto\n      - iPhone-SOCKS5\n      - DIRECT", y6)
         self.assertIn("  - name: Auto\n    type: fallback\n    proxies:\n      - iPhone-SOCKS5\n      - DIRECT", y6)
-        self.assertIn('url: "https://cp.cloudflare.com/generate_204"', y6)
+        self.assertIn('url: "http://cp.cloudflare.com/generate_204"', y6)
         self.assertIn('expected-status: "204"', y6)
+        self.assertIn("interval: 20", y6)
+        self.assertIn("timeout: 1500", y6)
+        self.assertIn("max-failed-times: 1", y6)
+        self.assertIn("lazy: true", y6)
         self.assertIn("MATCH,Proxy", y6)
         # No duplicate 10.7.0.1/32 rule if proxy host itself is 10.7.0.1
         y_loop = clashmi.render_yaml("10.7.0.1", 9876)

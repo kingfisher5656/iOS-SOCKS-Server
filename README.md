@@ -13,7 +13,7 @@ A lightweight HTTP/SOCKS5/WPAD tethering proxy for **a-Shell** and **a-Shell min
 ### 2. Open a-Shell, copy and paste this line, and press Enter
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/socks5-gui/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/socks5-gui-dev/install.sh | sh
 ```
 
 ### 3. Add the Shortcut for your app
@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/soc
 
 ### 2. Click this button and add the profile to Clash Mi
 
-[![Import Clash Mi Profile](https://img.shields.io/badge/Import_Clash_Mi_Profile-15337F?style=for-the-badge)](https://kingfisher5656.github.io/iOS-SOCKS-Server/clash.html)
+[![Import Clash Mi Profile (Dev)](https://img.shields.io/badge/Import_Clash_Mi_Profile_Dev-15337F?style=for-the-badge)](https://kingfisher5656.github.io/iOS-SOCKS-Server/clash.html?branch=socks5-gui-dev)
 
 ### 3. Turn on Clash Mi VPN
 
@@ -121,7 +121,7 @@ curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/soc
 
 <small>[Clash Mi](https://github.com/KaringX/clashmi) routes all TCP + UDP/QUIC traffic (including Tailscale MagicDNS & subnet routes) through your iPhone across iOS, Android, macOS, Windows, and Linux using one always-on profile—automatically switching to `DIRECT` whenever the iPhone proxy is not reachable, switching back to `iPhone-SOCKS5` once it is, and keeping `10.7.0.1` loopback enabled for iOS sideloading (BariStore / SideStore / StikDebug) without switching profiles.</small>
 
-- <small>**HTTPS Fallback (Quick Install button):** Imports the default `172.20.10.1:9876` Personal Hotspot profile over HTTPS from the [1-Click Import Page](https://kingfisher5656.github.io/iOS-SOCKS-Server/clash.html) without needing to join Hotspot first. *(Shared Wi-Fi, custom ports, and custom Tailscale subnet routes require the live iPhone page below.)*</small>
+- <small>**HTTPS Fallback (Quick Install button):** Imports the default `172.20.10.1:9876` Personal Hotspot profile over HTTPS from the [1-Click Import Page](https://kingfisher5656.github.io/iOS-SOCKS-Server/clash.html?branch=socks5-gui-dev) without needing to join Hotspot first. *(Shared Wi-Fi, custom ports, and custom Tailscale subnet routes require the live iPhone page below.)*</small>
 - <small>**1-Click Setup Page (live from iPhone):** Connect to Personal Hotspot or shared Wi-Fi with `socks5` running, open `http://172.20.10.1:8088/clash` (or scan the **1-Click Page (Camera)** QR in the iPhone dashboard), and click **Add to Clash Mi (1-Click)**.</small>
 - <small>**Scan inside Clash Mi:** Switch the dashboard QR to **Scan in Clash Mi**, then in Clash Mi tap **`+`** › **Scan QR Code** (imports `http://172.20.10.1:8088/clash.yaml` directly).</small>
 - <small>**Activating:** Tap the save checkmark (**✓**), select **iPhone-SOCKS5**, and press **Connect**. On Windows, run Clash Mi as Administrator for full-device TUN mode (System Proxy mode works without elevation).</small>

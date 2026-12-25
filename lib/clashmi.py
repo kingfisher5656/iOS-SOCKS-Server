@@ -31,7 +31,7 @@ PROXY_NAME = "iPhone-SOCKS5"
 GROUP_NAME = "Proxy"
 AUTO_GROUP_NAME = "Auto"
 LOOPBACK_ADDRESS = "10.7.0.1"
-HEALTH_CHECK_URL = "https://cp.cloudflare.com/generate_204"
+HEALTH_CHECK_URL = "http://cp.cloudflare.com/generate_204"
 
 
 def _strip_brackets(host: str) -> str:
@@ -249,8 +249,8 @@ def render_yaml(
         '    url: "%s"' % HEALTH_CHECK_URL,
         '    expected-status: "204"',
         "    interval: 20",
-        "    timeout: 3000",
-        "    max-failed-times: 2",
+        "    timeout: 1500",
+        "    max-failed-times: 1",
         "    lazy: true",
         "",
         "rules:",

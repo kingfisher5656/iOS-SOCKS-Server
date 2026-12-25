@@ -1,6 +1,6 @@
 #!/bin/sh
 # One-line installer for iOS-SOCKS-Server in a-Shell and a-Shell mini:
-#   curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/socks5-gui/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/socks5-gui-dev/install.sh | sh
 #
 # Installs the app into ~/Documents/.ios-socks/app and the `socks5` command into
 # ~/Documents/bin/socks5 (a-Shell searches ~/Documents/bin on PATH).
@@ -13,7 +13,7 @@
 # - Never call `python3 -c` (ios_system re-splits arguments).
 
 REPO="${SOCKS5_REPO:-kingfisher5656/iOS-SOCKS-Server}"
-BRANCH="${SOCKS5_BRANCH:-socks5-gui}"
+BRANCH="${SOCKS5_BRANCH:-socks5-gui-dev}"
 TARBALL="${SOCKS5_TARBALL:-https://codeload.github.com/$REPO/tar.gz/refs/heads/$BRANCH}"
 
 if [ -n "$IOS_SOCKS_HOME" ]; then
