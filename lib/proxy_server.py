@@ -86,11 +86,17 @@ async def forwarder_loop(
     stat_fn: Callable[[int], None],
     idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
     activity: _ActivityTracker | None = None,
+    *,
+    external_idle: bool = False,
 ) -> None:
     loop = asyncio.get_running_loop()
     if activity is None:
         activity = _ActivityTracker(loop.time())
-    poll = min(float(idle_timeout), 60.0) if (idle_timeout and idle_timeout > 0) else None
+    poll = (
+        None
+        if external_idle
+        else (min(float(idle_timeout), 60.0) if (idle_timeout and idle_timeout > 0) else None)
+    )
     eof_clean = False
     try:
         while True:
@@ -106,10 +112,12 @@ async def forwarder_loop(
             if not buf:
                 eof_clean = True
                 break
-            activity.touch(loop.time())
+            now = loop.time()
+            activity.last = now
             stat_fn(len(buf))
             writer.write(buf)
             await writer.drain()
+            activity.last = loop.time()
     except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError):
         pass
     finally:
@@ -138,7 +146,7 @@ class CustomSourceAddressResolver:
         connect_host_ipv4: str | None,
         connect_host_ipv6: str | None,
     ):
-        from dns import asyncresolver
+        from dns import asyncresolver, resolver as dns_resolver
 
         if isinstance(resolver_or_servers, (list, tuple)):
             raw_servers = list(resolver_or_servers)
@@ -146,6 +154,8 @@ class CustomSourceAddressResolver:
             raw_servers = list(getattr(resolver_or_servers, "nameservers", ()))
 
         self.resolver = asyncresolver.Resolver(configure=False)
+        if hasattr(dns_resolver, "LRUCache"):
+            self.resolver.cache = dns_resolver.LRUCache(max_size=512)
         self.resolver_source: str | None = None
 
         if connect_host_ipv4 is not None or connect_host_ipv6 is not None:
@@ -261,29 +271,66 @@ class AsyncProxyHandler:
 
     async def tcp_forward(self, connection: Connection) -> None:
         s_reader, s_writer = connection
-        configure_tcp_socket(self.writer)
         configure_tcp_socket(s_writer)
-        activity = _ActivityTracker(asyncio.get_running_loop().time())
+        loop = asyncio.get_running_loop()
+        activity = _ActivityTracker(loop.time())
         idle = self.server.idle_timeout
-        try:
-            await asyncio.gather(
-                forwarder_loop(
-                    s_reader,
-                    self.writer,
-                    self.server.traffic_stats.add_inbound,
-                    idle_timeout=idle,
-                    activity=activity,
-                ),
-                forwarder_loop(
-                    self.reader,
-                    s_writer,
-                    self.server.traffic_stats.add_outbound,
-                    idle_timeout=idle,
-                    activity=activity,
-                ),
-                return_exceptions=True,
+
+        t_in = asyncio.create_task(
+            forwarder_loop(
+                s_reader,
+                self.writer,
+                self.server.traffic_stats.add_inbound,
+                idle_timeout=idle,
+                activity=activity,
+                external_idle=True,
             )
+        )
+        t_out = asyncio.create_task(
+            forwarder_loop(
+                self.reader,
+                s_writer,
+                self.server.traffic_stats.add_outbound,
+                idle_timeout=idle,
+                activity=activity,
+                external_idle=True,
+            )
+        )
+        timer_handle: asyncio.TimerHandle | None = None
+
+        if idle and idle > 0:
+            idle_sec = float(idle)
+
+            def _check_idle() -> None:
+                nonlocal timer_handle
+                timer_handle = None
+                if t_in.done() and t_out.done():
+                    return
+                remaining = idle_sec - (loop.time() - activity.last)
+                if remaining > 0.001:
+                    timer_handle = loop.call_later(remaining, _check_idle)
+                    return
+                for t in (t_in, t_out):
+                    if not t.done():
+                        t.cancel()
+                for w in (s_writer, self.writer):
+                    if not w.is_closing():
+                        try:
+                            w.close()
+                        except Exception:
+                            pass
+
+            timer_handle = loop.call_later(idle_sec, _check_idle)
+
+        try:
+            await asyncio.gather(t_in, t_out, return_exceptions=True)
         finally:
+            if timer_handle is not None:
+                timer_handle.cancel()
+            for t in (t_in, t_out):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(t_in, t_out, return_exceptions=True)
             await safe_close_writer(s_writer)
             await safe_close_writer(self.writer)
 
@@ -314,6 +361,9 @@ class AsyncProxyServer:
         self.peer_filter = peer_filter
         self._server: asyncio.AbstractServer | None = None
         self._active_writers: set[asyncio.StreamWriter] = set()
+        self._active_tasks: set[asyncio.Task[None]] = set()
+        self._inflight_dns: dict[tuple[int, str, str], asyncio.Task[list[str]]] = {}
+        self._routing_gen: int = 0
         self.pinned_mode: bool = False
         self.resolver: DefaultAddressResolver | CustomSourceAddressResolver | SplitAddressResolver = DefaultAddressResolver()
         self.connect_host_ipv4: str | None = None
@@ -356,6 +406,7 @@ class AsyncProxyServer:
                 self.resolver = base_resolver
         else:
             self.resolver = DefaultAddressResolver()
+        self._routing_gen += 1
 
     async def start(self) -> asyncio.AbstractServer:
         """Bind and start accepting connections immediately (raises OSError on bind failure)."""
@@ -371,7 +422,13 @@ class AsyncProxyServer:
     async def stop(self, *, close_clients: bool = True, timeout: float = 2.0) -> None:
         server = self._server
         self._server = None
+        cancelled_tasks: list[asyncio.Task[None]] = []
         if close_clients:
+            cur = asyncio.current_task()
+            for t in list(self._active_tasks):
+                if t is not cur and not t.done():
+                    t.cancel()
+                    cancelled_tasks.append(t)
             for w in list(self._active_writers):
                 try:
                     w.close()
@@ -386,6 +443,14 @@ class AsyncProxyServer:
             except (asyncio.TimeoutError, OSError):
                 if close_clients and hasattr(server, "abort_clients"):
                     server.abort_clients()
+        if cancelled_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*cancelled_tasks, return_exceptions=True),
+                    timeout=min(timeout, 1.0),
+                )
+            except asyncio.TimeoutError:
+                pass
 
     async def restart(self) -> asyncio.AbstractServer:
         """Rebind the listening socket without blocking on existing active clients."""
@@ -416,11 +481,16 @@ class AsyncProxyServer:
 
         configure_tcp_socket(writer)
         handler = self.handler_class(reader, writer, server=self)
+        task = asyncio.current_task()
+        if task is not None:
+            self._active_tasks.add(task)
         self._active_writers.add(writer)
         self.traffic_stats.add_connection()
         try:
             await handler.handle()
         finally:
+            if task is not None:
+                self._active_tasks.discard(task)
             self._active_writers.discard(writer)
             self.traffic_stats.remove_connection()
             await safe_close_writer(writer)
@@ -478,8 +548,28 @@ class AsyncProxyServer:
         else:
             raise OSError("Host %s could not be resolved" % (address,))
 
-    async def dummy_resolve(self):
-        raise Exception("address family not supported")
+    async def _resolve_family(self, family: str, domain: str) -> list[str]:
+        """Deduplicate simultaneous in-flight DNS lookups for the same hostname & family."""
+        key = (self._routing_gen, family, domain.lower())
+        task = self._inflight_dns.get(key)
+        if task is None:
+            resolver = self.resolver
+            coro = (
+                resolver.resolve_ipv4(domain)
+                if family == "A"
+                else resolver.resolve_ipv6(domain)
+            )
+            task = asyncio.create_task(coro)
+            self._inflight_dns[key] = task
+
+            def _cleanup(done_task: asyncio.Task[list[str]], k=key) -> None:
+                if self._inflight_dns.get(k) is done_task:
+                    self._inflight_dns.pop(k, None)
+                if not done_task.cancelled():
+                    done_task.exception()
+
+            task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 
     async def _resolve_domain(self, address: SocketAddress) -> GenericAddress:
         domain, port = address
@@ -493,25 +583,33 @@ class AsyncProxyServer:
             result.ipv6 = address
             return result
 
-        if self.connect_host_ipv4 is None and self.connect_host_ipv6 is not None:
-            ipv4_resolver = self.dummy_resolve()
-        else:
-            ipv4_resolver = self.resolver.resolve_ipv4(domain)
+        want_v4 = not (self.connect_host_ipv4 is None and self.connect_host_ipv6 is not None)
+        want_v6 = not (self.connect_host_ipv4 is not None and self.connect_host_ipv6 is None)
 
-        if self.connect_host_ipv4 is not None and self.connect_host_ipv6 is None:
-            ipv6_resolver = self.dummy_resolve()
-        else:
-            ipv6_resolver = self.resolver.resolve_ipv6(domain)
-
-        ipv4, ipv6 = await asyncio.gather(
-            ipv4_resolver,
-            ipv6_resolver,
-            return_exceptions=True,
-        )
-        if not isinstance(ipv4, BaseException) and ipv4:
-            result.ipv4 = (random.choice(ipv4), port)
-        if not isinstance(ipv6, BaseException) and ipv6:
-            result.ipv6 = (random.choice(ipv6), port)
+        if want_v4 and want_v6:
+            ipv4, ipv6 = await asyncio.gather(
+                self._resolve_family("A", domain),
+                self._resolve_family("AAAA", domain),
+                return_exceptions=True,
+            )
+            if not isinstance(ipv4, BaseException) and ipv4:
+                result.ipv4 = (random.choice(ipv4), port)
+            if not isinstance(ipv6, BaseException) and ipv6:
+                result.ipv6 = (random.choice(ipv6), port)
+        elif want_v4:
+            try:
+                ipv4 = await self._resolve_family("A", domain)
+                if ipv4:
+                    result.ipv4 = (random.choice(ipv4), port)
+            except Exception:
+                pass
+        elif want_v6:
+            try:
+                ipv6 = await self._resolve_family("AAAA", domain)
+                if ipv6:
+                    result.ipv6 = (random.choice(ipv6), port)
+            except Exception:
+                pass
         return result
 
     async def resolve_address(

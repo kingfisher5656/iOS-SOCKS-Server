@@ -161,10 +161,9 @@ def _parse_ifconfig(text: str) -> list[ifaddrs.Interface]:
 
 
 def read_interfaces() -> list[ifaddrs.Interface]:
-    """Read active (IFF_UP) network interfaces via getifaddrs, falling back to ifconfig."""
+    """Read active (IFF_UP) IPv4/IPv6 interfaces via getifaddrs, falling back to ifconfig."""
     try:
-        raw = ifaddrs.get_interfaces()
-        return [i for i in raw if i.addr and (i.flags & ifaddrs.IFF_UP)]
+        return ifaddrs.get_active_ip_interfaces()
     except Exception as e:
         logger.debug("getifaddrs failed (%s), falling back to ifconfig", e)
         try:
@@ -348,20 +347,23 @@ def detect_network(
         None,
     )
 
-    # Detect Wi-Fi interface: prefer route-selected en*, then en0, then any non-link-local en*, then link-local en*
-    en_ipv4 = [i for i in iftypes["en"] if i.addr.family == socket.AF_INET]
+    # Detect Wi-Fi interface only when Hotspot is not active; skip route lookup when unambiguous.
     wifi_iface = None
-    if en_ipv4:
-        routable = [i for i in en_ipv4 if not _is_link_local_ipv4(i.addr.address)]
-        if routable:
-            route_ip = _route_local_ipv4()
-            wifi_iface = (
-                next((i for i in routable if i.addr.address == route_ip), None)
-                or next((i for i in routable if i.name == "en0"), None)
-                or routable[0]
-            )
-        else:
-            wifi_iface = en_ipv4[0]
+    if hotspot_iface is None:
+        en_ipv4 = [i for i in iftypes["en"] if i.addr.family == socket.AF_INET]
+        if en_ipv4:
+            routable = [i for i in en_ipv4 if not _is_link_local_ipv4(i.addr.address)]
+            if len(routable) == 1:
+                wifi_iface = routable[0]
+            elif len(routable) > 1:
+                route_ip = _route_local_ipv4()
+                wifi_iface = (
+                    next((i for i in routable if i.addr.address == route_ip), None)
+                    or next((i for i in routable if i.name == "en0"), None)
+                    or routable[0]
+                )
+            else:
+                wifi_iface = en_ipv4[0]
 
     if hotspot_iface:
         state.proxy_host = hotspot_iface.addr.address

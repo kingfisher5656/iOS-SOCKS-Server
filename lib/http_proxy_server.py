@@ -123,10 +123,13 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
             )
             return
 
-        self.send_response(200, "Connection established")
-        self.end_headers()
-        await self.writer.drain()
-        await self.tcp_forward(connection)
+        try:
+            self.send_response(200, "Connection established")
+            self.end_headers()
+            await self.writer.drain()
+            await self.tcp_forward(connection)
+        finally:
+            await safe_close_writer(connection[1])
 
     async def do_verb(self) -> None:
         try:
@@ -165,31 +168,25 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
             )
             return
 
-        self.log_request()
+        try:
+            self.log_request()
 
-        s_reader, s_writer = connection
-        headers = copy.copy(self.headers)
-        del headers["Connection"]
-        headers["Connection"] = "close"
-        del headers["Proxy-Connection"]
-        target_path = parse.urlunparse(("", "", path or "/", params, query, ""))
-        s_writer.write(
-            (
-                "%s %s %s\r\n"
-                % (
-                    self.command,
-                    target_path,
-                    self.request_version,
-                )
-            ).encode("utf-8")
-        )
-        for k, v in headers.items():
-            s_writer.write(("%s: %s\r\n" % (k, v)).encode("utf-8"))
-        s_writer.write(b"\r\n")
-        await s_writer.drain()
+            _, s_writer = connection
+            headers = copy.copy(self.headers)
+            del headers["Connection"]
+            headers["Connection"] = "close"
+            del headers["Proxy-Connection"]
+            target_path = parse.urlunparse(("", "", path or "/", params, query, ""))
+            parts = ["%s %s %s\r\n" % (self.command, target_path, self.request_version)]
+            parts.extend("%s: %s\r\n" % (k, v) for k, v in headers.items())
+            parts.append("\r\n")
+            s_writer.write("".join(parts).encode("utf-8"))
+            await s_writer.drain()
 
-        # Simple proxy: forward upstream response and close connection at the end.
-        await self.tcp_forward(connection)
+            # Simple proxy: forward upstream response and close connection at the end.
+            await self.tcp_forward(connection)
+        finally:
+            await safe_close_writer(connection[1])
 
     do_GET = do_verb
     do_HEAD = do_verb

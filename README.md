@@ -59,20 +59,20 @@ curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/soc
 
 #### More Information (Dashboard, Commands, Configuration & Advanced Setup)
 
-<small>Inspired by [BariStore](https://github.com/barismd/BariStore)'s a-Shell architecture: one-line install, built-in Web UI, silent-audio background keepalive, 1-tap Home Screen icon, and automatic socket recovery. Also supports **Pythonista** on iOS.</small>
+<small>Inspired by [BariStore](https://github.com/barismd/BariStore)'s a-Shell architecture: one-line install, built-in iOS-style Web UI, silent-audio background keepalive, 1-tap iOS Shortcut launch, and automatic socket recovery. Also supports **Pythonista** on iOS.</small>
 
 ##### Dashboard & Features
 
-<small>Running `socks5` (or the Shortcut) opens the built-in dashboard inside a-Shell with:</small>
+<small>Running `socks5` (or the Shortcut) opens the built-in dashboard inside a-Shell with a clean Home screen (**Status**, **Live Traffic**, **Connect Devices ›**, **Settings ›**) and:</small>
 
-- <small>**1-tap Copy** for PAC URL, SOCKS5, and HTTP Proxy addresses</small>
+- <small>**1-tap Copy** inside **Connect Devices** for Clash Mi URLs, PAC URL, SOCKS5, and HTTP Proxy addresses</small>
 - <small>**Silent-audio background keepalive** (mixed with other apps, no Now Playing hijacking) so you can switch apps or lock your screen while tethered devices stay connected</small>
 - <small>**Auto-Stop Without Hotspot (on by default):** automatically pauses the proxy and releases background keepalive when Personal Hotspot turns off (so iOS can suspend a-Shell and save battery), and resumes both automatically once Hotspot is back on and a-Shell / a-Shell mini is in the foreground (toggle off in Settings for shared Wi-Fi mode)</small>
 - <small>**Start in any order:** start `socks5` *before* or *after* devices join Personal Hotspot, and disconnect/reconnect without restarting</small>
 - <small>**Live settings** saved to `~/Documents/.ios-socks/settings.json` — no editing Python files</small>
 - <small>**Automatic socket recovery** if iOS ever suspends a-Shell during a phone call or interruption</small>
-- <small>**1-click Clash Mi client setup** across **iOS, Android, macOS, Windows, and Linux**: built-in dashboard QR codes and a 1-click `Add to Clash Mi` page served directly from your iPhone at `http://172.20.10.1:8088/clash` (plus live YAML profile at `/clash.yaml`) with **proxy-first automatic fallback to direct internet** (when away from the hotspot or when `socks5` is stopped) and built-in `10.7.0.1` loopback for iOS sideloading (BariStore / SideStore / StikDebug)</small>
-- <small>**1-tap Home Screen icon** (via `.mobileconfig` Web Clip in Tools › Add to Home Screen, or a Shortcut)</small>
+- <small>**1-click Clash Mi client setup** across **iOS, Android, macOS, Windows, and Linux**: built-in dashboard QR codes in **Connect Devices** (defaulting to **Scan in Clash Mi**) and a 1-click `Add to Clash Mi` page served directly from your iPhone at `http://172.20.10.1:8088/clash` (plus live YAML profile at `/clash.yaml`) with **proxy-first automatic fallback to direct internet** (when away from the hotspot or when `socks5` is stopped) and built-in `10.7.0.1` loopback for iOS sideloading (BariStore / SideStore / StikDebug)</small>
+- <small>**1-tap iOS Shortcut link** in **Settings** (automatically matched to **a-Shell** or **a-Shell mini**) that also turns on Personal Hotspot automatically</small>
 
 ##### Commands
 
@@ -88,9 +88,9 @@ curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/soc
 | <small>`socks5 --routing auto\|system\|pinned`</small> | <small>Override outgoing routing mode for this run.</small> |
 | <small>`socks5 --allow-all`</small> | <small>Listen on all interfaces without the local-client allowlist.</small> |
 
-##### 1-Tap Home Screen Launch (Manual / Alternative)
+##### 1-Tap Home Screen Launch (iOS Shortcut)
 
-- <small>**Profile (no Shortcut needed):** In the running dashboard, tap **Tools › Add to Home Screen › Install**, tap Allow in Safari, then **Settings › Profile Downloaded › Install**. Tapping the Home Screen icon launches a-Shell and runs `socks5` directly.</small>
+- <small>**Prebuilt Shortcut (recommended):** Open **Settings › iOS Shortcut** inside the dashboard (automatically matched to **a-Shell** or **a-Shell mini**) or use the Quick Install links above. It automatically turns on Personal Hotspot and launches `socks5`.</small>
 - <small>**Custom Shortcut:** Create a Shortcut with a-Shell's **Execute Command** action (`socks5`, Show More › Open the app: **Yes**), then **ⓘ › Add to Home Screen**.</small>
 
 ##### Modes & Configuration
@@ -122,8 +122,8 @@ curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/soc
 <small>[Clash Mi](https://github.com/KaringX/clashmi) routes all TCP + UDP/QUIC traffic (including Tailscale MagicDNS & subnet routes) through your iPhone across iOS, Android, macOS, Windows, and Linux using one always-on profile—automatically switching to `DIRECT` whenever the iPhone proxy is not reachable, switching back to `iPhone-SOCKS5` once it is, and keeping `10.7.0.1` loopback enabled for iOS sideloading (BariStore / SideStore / StikDebug) without switching profiles.</small>
 
 - <small>**HTTPS Fallback (Quick Install button):** Imports the default `172.20.10.1:9876` Personal Hotspot profile over HTTPS from the [1-Click Import Page](https://kingfisher5656.github.io/iOS-SOCKS-Server/clash.html) without needing to join Hotspot first. *(Shared Wi-Fi, custom ports, and custom Tailscale subnet routes require the live iPhone page below.)*</small>
-- <small>**1-Click Setup Page (live from iPhone):** Connect to Personal Hotspot or shared Wi-Fi with `socks5` running, open `http://172.20.10.1:8088/clash` (or scan the **1-Click Page (Camera)** QR in the iPhone dashboard), and click **Add to Clash Mi (1-Click)**.</small>
-- <small>**Scan inside Clash Mi:** Switch the dashboard QR to **Scan in Clash Mi**, then in Clash Mi tap **`+`** › **Scan QR Code** (imports `http://172.20.10.1:8088/clash.yaml` directly).</small>
+- <small>**Scan inside Clash Mi (default QR):** Open **Connect Devices** in the dashboard (defaults to **Scan in Clash Mi**), then in Clash Mi tap **`+`** › **Scan QR Code** (imports `http://172.20.10.1:8088/clash.yaml` directly).</small>
+- <small>**1-Click Setup Page (live from iPhone):** Connect to Personal Hotspot or shared Wi-Fi with `socks5` running, open `http://172.20.10.1:8088/clash` (or switch the dashboard QR to **1-Click Page (Camera)**), and click **Add to Clash Mi (1-Click)**.</small>
 - <small>**Activating:** Tap the save checkmark (**✓**), select **iPhone-SOCKS5**, and press **Connect**. On Windows, run Clash Mi as Administrator for full-device TUN mode (System Proxy mode works without elevation).</small>
 
 ###### Native System Proxy / PAC (No Client App Needed)

@@ -17,9 +17,18 @@ import subprocess
 import sys
 
 
+SHORTCUT_URL_ASHELL = "https://www.icloud.com/shortcuts/416f29bed9e04221a324bd4e56fa2f7f"
+SHORTCUT_URL_ASHELL_MINI = "https://www.icloud.com/shortcuts/7f6c0d26b85d4e9c90be1032f12da9d5"
+
+
 def is_ashell() -> bool:
     """True when running inside a-Shell or a-Shell mini."""
     return os.environ.get("TERM_PROGRAM") == "a-Shell"
+
+
+def is_ashell_mini() -> bool:
+    """True when running inside a-Shell mini."""
+    return os.environ.get("APPNAME") == "a-Shell-mini"
 
 
 def is_pythonista() -> bool:
@@ -29,7 +38,7 @@ def is_pythonista() -> bool:
 
 def app_name() -> str:
     """Human-readable app name as iOS shows it."""
-    if os.environ.get("APPNAME") == "a-Shell-mini":
+    if is_ashell_mini():
         return "a-Shell mini"
     if is_ashell():
         return "a-Shell"
@@ -40,7 +49,17 @@ def app_name() -> str:
 
 def url_scheme() -> str:
     """The a-Shell URL scheme specific to this app build."""
-    return "ashellmini" if os.environ.get("APPNAME") == "a-Shell-mini" else "ashellplus"
+    return "ashellmini" if is_ashell_mini() else "ashellplus"
+
+
+def shortcut_url() -> str:
+    """iCloud Shortcut URL matching this a-Shell build (original or mini)."""
+    return SHORTCUT_URL_ASHELL_MINI if is_ashell_mini() else SHORTCUT_URL_ASHELL
+
+
+def shortcut_app_label() -> str:
+    """Display label for the matched iOS Shortcut target app."""
+    return "a-Shell mini" if is_ashell_mini() else "a-Shell"
 
 
 def leave_group_folder() -> bool:

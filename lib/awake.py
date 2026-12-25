@@ -21,6 +21,7 @@ Adapted from BariStore's device-proven `baristore/awake.py`:
 
 import ctypes
 import logging
+import queue
 import threading
 import time
 from typing import Any
@@ -41,22 +42,40 @@ class UnavailableError(OSError):
     """Permanent platform unavailability (e.g. non-iOS where AVAudioSession doesn't exist)."""
 
 
+_OBJC_LIB: Any = None
+_OBJC_SEND: int = 0
+_OBJC_LOCK = threading.Lock()
+
+
+def _load_objc_avfoundation() -> tuple[Any, int]:
+    global _OBJC_LIB, _OBJC_SEND
+    with _OBJC_LOCK:
+        if _OBJC_LIB is not None:
+            return _OBJC_LIB, _OBJC_SEND
+        try:
+            lib = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+            ctypes.CDLL("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
+        except OSError as e:
+            raise UnavailableError(str(e)) from e
+        lib.objc_getClass.restype = ID
+        lib.objc_getClass.argtypes = [ctypes.c_char_p]
+        lib.sel_registerName.restype = ID
+        lib.sel_registerName.argtypes = [ctypes.c_char_p]
+        lib.objc_autoreleasePoolPush.restype = ID
+        lib.objc_autoreleasePoolPop.argtypes = [ID]
+        send = ctypes.cast(lib.objc_msgSend, ID).value
+        _OBJC_LIB = lib
+        _OBJC_SEND = send
+        return lib, send
+
+
 class ObjC:
     """Typed objc_msgSend wrapper using ctypes, with explicit autorelease pools."""
 
     def __init__(self) -> None:
-        try:
-            self.lib = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
-            ctypes.CDLL("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
-        except OSError as e:
-            raise UnavailableError(str(e)) from e
-        self.lib.objc_getClass.restype = ID
-        self.lib.objc_getClass.argtypes = [ctypes.c_char_p]
-        self.lib.sel_registerName.restype = ID
-        self.lib.sel_registerName.argtypes = [ctypes.c_char_p]
-        self.lib.objc_autoreleasePoolPush.restype = ID
-        self.lib.objc_autoreleasePoolPop.argtypes = [ID]
-        self.send = ctypes.cast(self.lib.objc_msgSend, ID).value
+        self.lib, self.send = _load_objc_avfoundation()
+        self._protos: dict[tuple[Any, ...], Any] = {}
+        self._sels: dict[str, Any] = {}
 
     def cls(self, name: str) -> int:
         c = self.lib.objc_getClass(name.encode("ascii"))
@@ -64,9 +83,20 @@ class ObjC:
             raise UnavailableError("Objective-C class %s not available" % name)
         return c
 
+    def _sel(self, selector: str) -> Any:
+        sel = self._sels.get(selector)
+        if sel is None:
+            sel = self.lib.sel_registerName(selector.encode("ascii"))
+            self._sels[selector] = sel
+        return sel
+
     def call(self, restype: Any, obj: Any, selector: str, *args: tuple[Any, Any]) -> Any:
-        fn = ctypes.CFUNCTYPE(restype, ID, ID, *(t for t, _ in args))(self.send)
-        return fn(obj, self.lib.sel_registerName(selector.encode("ascii")), *(v for _, v in args))
+        key = (restype,) + tuple(t for t, _ in args)
+        fn = self._protos.get(key)
+        if fn is None:
+            fn = ctypes.CFUNCTYPE(restype, ID, ID, *(t for t, _ in args))(self.send)
+            self._protos[key] = fn
+        return fn(obj, self._sel(selector), *(v for _, v in args))
 
     def new(self, name: str) -> Any:
         return self.call(ID, self.call(ID, self.cls(name), "alloc"), "init")
@@ -397,8 +427,11 @@ class _UIKitAppState:
         self._ui_app_cls: Any = None
         self._ns_invocation_cls: Any = None
         self._app: Any = None
-        self._inflight: threading.Thread | None = None
+        self._worker: threading.Thread | None = None
+        self._work_q: queue.Queue[Any] = queue.Queue(maxsize=1)
+        self._wedged_done: threading.Event | None = None
         self._protos: dict[tuple[Any, ...], Any] = {}
+        self._sels: dict[str, Any] = {}
 
     def _ensure_loaded(self) -> bool:
         if self._loaded:
@@ -429,7 +462,11 @@ class _UIKitAppState:
             return False
 
     def _sel(self, name: str) -> Any:
-        return self._lib.sel_registerName(name.encode("ascii"))
+        sel = self._sels.get(name)
+        if sel is None:
+            sel = self._lib.sel_registerName(name.encode("ascii"))
+            self._sels[name] = sel
+        return sel
 
     def _call(self, restype: Any, obj: Any, selector: str, *args: tuple[Any, Any]) -> Any:
         key = (restype,) + tuple(t for t, _ in args)
@@ -439,10 +476,47 @@ class _UIKitAppState:
             self._protos[key] = fn
         return fn(obj, self._sel(selector), *(v for _, v in args))
 
+    def _ensure_worker(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            return
+
+        def _worker_loop() -> None:
+            while True:
+                inv, ret_type, done, state_lock, result_box, timed_out_box = self._work_q.get()
+                p = self._lib.objc_autoreleasePoolPush()
+                try:
+                    self._call(
+                        None,
+                        inv,
+                        "performSelectorOnMainThread:withObject:waitUntilDone:",
+                        (ID, self._sel("invoke")),
+                        (ID, None),
+                        (ctypes.c_bool, True),
+                    )
+                    buf = ret_type()
+                    self._call(None, inv, "getReturnValue:", (ID, ctypes.addressof(buf)))
+                    with state_lock:
+                        if not timed_out_box[0]:
+                            result_box.append(buf.value)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        self._call(None, inv, "release")
+                    except Exception:
+                        pass
+                    self._lib.objc_autoreleasePoolPop(p)
+                    done.set()
+
+        t = threading.Thread(target=_worker_loop, daemon=True, name="uikit-state")
+        t.start()
+        self._worker = t
+
     def _on_main(self, target: Any, selector: str, ret_type: Any, timeout: float = 2.0) -> tuple[bool, Any]:
-        if self._inflight is not None and self._inflight.is_alive():
-            return False, None
-        self._inflight = None
+        if self._wedged_done is not None:
+            if not self._wedged_done.is_set():
+                return False, None
+            self._wedged_done = None
 
         pool = self._lib.objc_autoreleasePoolPush()
         try:
@@ -463,41 +537,15 @@ class _UIKitAppState:
         done = threading.Event()
         state_lock = threading.Lock()
         result_box: list[Any] = []
-        timed_out = False
+        timed_out_box = [False]
 
-        def _perform() -> None:
-            p = self._lib.objc_autoreleasePoolPush()
-            try:
-                self._call(
-                    None,
-                    inv,
-                    "performSelectorOnMainThread:withObject:waitUntilDone:",
-                    (ID, self._sel("invoke")),
-                    (ID, None),
-                    (ctypes.c_bool, True),
-                )
-                buf = ret_type()
-                self._call(None, inv, "getReturnValue:", (ID, ctypes.addressof(buf)))
-                with state_lock:
-                    if not timed_out:
-                        result_box.append(buf.value)
-            except Exception:
-                pass
-            finally:
-                try:
-                    self._call(None, inv, "release")
-                except Exception:
-                    pass
-                self._lib.objc_autoreleasePoolPop(p)
-                done.set()
-
-        t = threading.Thread(target=_perform, daemon=True, name="uikit-state")
-        t.start()
+        self._ensure_worker()
+        self._work_q.put((inv, ret_type, done, state_lock, result_box, timed_out_box))
         if not done.wait(timeout):
             with state_lock:
                 if not done.is_set():
-                    timed_out = True
-                    self._inflight = t
+                    timed_out_box[0] = True
+                    self._wedged_done = done
                     return False, None
         if not result_box:
             return False, None
