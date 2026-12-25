@@ -15,7 +15,6 @@ REQUIRED_FILES = (
     os.path.join("lib", "awake.py"),
     os.path.join("lib", "clashmi.py"),
     os.path.join("lib", "command.py"),
-    os.path.join("lib", "home.py"),
     os.path.join("lib", "http_proxy_server.py"),
     os.path.join("lib", "ifaddrs.py"),
     os.path.join("lib", "netinfo.py"),

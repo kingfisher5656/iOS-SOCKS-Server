@@ -9,13 +9,12 @@ import ipaddress
 import json
 import logging
 import os
-import queue
 import signal
 import socket
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any, Callable, Sequence
 
 from lib import VERSION, ashell, awake, clashmi, netinfo, state, updater, webui
@@ -209,10 +208,7 @@ def _host_header_ip(host_header: str) -> str | None:
     return str(ip)
 
 
-class _QuietThreadingHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
+class _QuietThreadingHTTPServer(webui.InterruptibleThreadingHTTPServer):
     def handle_error(self, request, client_address) -> None:
         exc = sys.exc_info()[1]
         if not isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout)):
@@ -380,6 +376,16 @@ def _probe_tcp_port(host: str, port: int, timeout: float = 1.0) -> bool:
     """Quick loopback/local TCP connect check to verify iOS hasn't reclaimed a listener."""
     probe_host = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
     try:
+        ip_obj = ipaddress.ip_address(probe_host)
+    except ValueError:
+        ip_obj = None
+    try:
+        if ip_obj is not None:
+            family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect((probe_host, port))
+                return True
         with socket.create_connection((probe_host, port), timeout=timeout):
             return True
     except OSError:
@@ -457,6 +463,7 @@ class ProxyApp:
         self._ipv6_failed_at: dict[str, float] = {}
         self._tailnet_networks = parse_tailnet_routes(self.settings["tailnet_routes"])
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._recoveries = 0
         self._dns_warned = False
         self._foreground_probe = foreground_probe or awake.is_foreground
@@ -466,6 +473,7 @@ class ProxyApp:
         self._waiting_for_foreground = False
         self._hotspot_lost_at: float | None = None
         self._last_resume_error: str | None = None
+        self._last_routing_key: tuple[Any, ...] | None = None
         self._pause_lock: asyncio.Lock | None = None
 
         self.listen_bind = "0.0.0.0" if self.settings["listen_host"] == "auto" else self.settings["listen_host"]
@@ -540,75 +548,83 @@ class ProxyApp:
             return None
         return self.settings["custom_resolvers"] or list(DEFAULT_RESOLVERS)
 
+    def _record_ipv6_probe(self, addr6: str, ok: bool, err: str | None) -> None:
+        with self._refresh_lock:
+            self._ipv6_cache[addr6] = (ok, err)
+            if not ok:
+                self._ipv6_failed_at[addr6] = time.monotonic()
+            else:
+                self._ipv6_failed_at.pop(addr6, None)
+
     def refresh_network(self) -> tuple[netinfo.NetworkState, str | None]:
         """Re-detect interfaces and push updated routing/DNS to active proxy servers.
 
         Returns (new_state, unprobed_ipv6_candidate).
         """
-        with self._lock:
-            cfg_routing = self.settings["outgoing_routing"]
-            use_vpn = self.settings["use_phone_vpn"]
-            cfg_dns = self.settings["use_system_dns"]
-            suffixes = list(self.settings["tailnet_dns_suffixes"])
-            plain = self.settings["plain_hostnames_via_phone"]
+        with self._refresh_lock:
+            with self._lock:
+                cfg_routing = self.settings["outgoing_routing"]
+                use_vpn = self.settings["use_phone_vpn"]
+                cfg_dns = self.settings["use_system_dns"]
+                suffixes = list(self.settings["tailnet_dns_suffixes"])
+                plain = self.settings["plain_hostnames_via_phone"]
+                custom_resolvers = tuple(self.settings["custom_resolvers"])
 
-        # Expire negative IPv6 probe results after 60s so transient cellular hiccups self-heal.
-        now_mono = time.monotonic()
-        for addr6, failed_ts in list(self._ipv6_failed_at.items()):
-            if now_mono - failed_ts >= 60.0:
-                self._ipv6_failed_at.pop(addr6, None)
-                self._ipv6_cache.pop(addr6, None)
+            # Expire negative IPv6 probe results after 60s so transient cellular hiccups self-heal.
+            now_mono = time.monotonic()
+            for addr6, failed_ts in list(self._ipv6_failed_at.items()):
+                if now_mono - failed_ts >= 60.0:
+                    self._ipv6_failed_at.pop(addr6, None)
+                    self._ipv6_cache.pop(addr6, None)
 
-        ns = netinfo.detect_network(
-            configured_routing=cfg_routing,
-            use_phone_vpn=use_vpn,
-            configured_use_system_dns=cfg_dns,
-            fallback_proxy_host=PROXY_HOST,
-            ipv6_probe_cache=self._ipv6_cache,
-        )
+            ns = netinfo.detect_network(
+                configured_routing=cfg_routing,
+                use_phone_vpn=use_vpn,
+                configured_use_system_dns=cfg_dns,
+                fallback_proxy_host=PROXY_HOST,
+                ipv6_probe_cache=self._ipv6_cache,
+            )
 
-        # Honor explicit top-level CONNECT_HOST overrides if user edited socks5.py
-        if ns.outgoing_routing == "pinned":
-            if CONNECT_HOST_IPV4:
-                ns.connect_host_ipv4 = CONNECT_HOST_IPV4
-            if CONNECT_HOST_IPV6:
-                ns.connect_host_ipv6 = CONNECT_HOST_IPV6
+            # Honor explicit top-level CONNECT_HOST overrides if user edited socks5.py
+            if ns.outgoing_routing == "pinned":
+                if CONNECT_HOST_IPV4:
+                    ns.connect_host_ipv4 = CONNECT_HOST_IPV4
+                if CONNECT_HOST_IPV6:
+                    ns.connect_host_ipv6 = CONNECT_HOST_IPV6
 
-        resolver_servers = self._build_resolver_servers(ns.use_system_dns)
-        is_pinned = ns.outgoing_routing == "pinned"
-        c4 = ns.connect_host_ipv4 if is_pinned else None
-        c6 = ns.connect_host_ipv6 if is_pinned else None
+            is_pinned = ns.outgoing_routing == "pinned"
+            c4 = ns.connect_host_ipv4 if is_pinned else None
+            c6 = ns.connect_host_ipv6 if is_pinned else None
 
-        with self._lock:
-            prev = self.net_state
-            self.net_state = ns
+            routing_key = (
+                is_pinned,
+                c4,
+                c6,
+                ns.use_system_dns,
+                custom_resolvers,
+                tuple(suffixes),
+                plain,
+            )
+            if routing_key != self._last_routing_key:
+                resolver_servers = self._build_resolver_servers(ns.use_system_dns)
+                for srv in (self.socks_server, self.http_server):
+                    srv.configure_routing(
+                        connect_host_ipv4=c4,
+                        connect_host_ipv6=c6,
+                        resolver=resolver_servers,
+                        system_dns_suffixes=suffixes,
+                        plain_hostnames_via_system_dns=plain,
+                        pinned_mode=is_pinned,
+                    )
+                self._last_routing_key = routing_key
 
-        routing_changed = (
-            prev.outgoing_routing != ns.outgoing_routing
-            or prev.connect_host_ipv4 != c4
-            or prev.connect_host_ipv6 != c6
-            or prev.use_system_dns != ns.use_system_dns
-        )
-        if (
-            routing_changed
-            or self.socks_server.pinned_mode != is_pinned
-            or self.socks_server.connect_host_ipv4 != c4
-            or self.socks_server.connect_host_ipv6 != c6
-        ):
-            for srv in (self.socks_server, self.http_server):
-                srv.configure_routing(
-                    connect_host_ipv4=c4,
-                    connect_host_ipv6=c6,
-                    resolver=resolver_servers,
-                    system_dns_suffixes=suffixes,
-                    plain_hostnames_via_system_dns=plain,
-                    pinned_mode=is_pinned,
-                )
+            with self._lock:
+                self.net_state = ns
 
-        unprobed = None
-        if ns.candidate_ipv6 and ns.candidate_ipv6 not in self._ipv6_cache:
-            unprobed = ns.candidate_ipv6
-        return ns, unprobed
+            unprobed = None
+            if ns.candidate_ipv6 and not CONNECT_HOST_IPV6 and ns.candidate_ipv6 not in self._ipv6_cache:
+                unprobed = ns.candidate_ipv6
+            return ns, unprobed
 
     def urls(self) -> dict[str, str]:
         with self._lock:
@@ -624,6 +640,7 @@ class ProxyApp:
             "clash_page": clashmi.setup_url(host, wp),
             "clash_yaml": clashmi.profile_url(host, wp),
             "clash_install": clashmi.install_uri(host, wp),
+            "shortcut": ashell.shortcut_url(),
             "dashboard": self.webui.url(),
         }
 
@@ -680,6 +697,7 @@ class ProxyApp:
         return {
             "version": VERSION,
             "app_name": ashell.app_name(),
+            "shortcut_label": ashell.shortcut_app_label(),
             "proxy": {
                 "paused": paused,
                 "pause_reason": "hotspot_off" if paused else None,
@@ -806,6 +824,11 @@ class ProxyApp:
                 if not self._paused_for_hotspot:
                     return True
             try:
+                _, unprobed_v6 = self.refresh_network()
+                if unprobed_v6:
+                    ok, err = await netinfo.probe_ipv6_connectivity(unprobed_v6, timeout=2.0)
+                    self._record_ipv6_probe(unprobed_v6, ok, err)
+                    self.refresh_network()
                 await self._start_proxy_servers()
             except OSError as e:
                 with self._lock:
@@ -914,22 +937,7 @@ class ProxyApp:
             current = dict(self.settings)
 
         # Re-apply routing/DNS/suffixes immediately (updates net_state before hotspot check)
-        suffixes = list(current["tailnet_dns_suffixes"])
-        plain = current["plain_hostnames_via_phone"]
-        ns, _ = self.refresh_network()
-        resolver_servers = self._build_resolver_servers(ns.use_system_dns)
-        is_pinned = ns.outgoing_routing == "pinned"
-        c4 = ns.connect_host_ipv4 if is_pinned else None
-        c6 = ns.connect_host_ipv6 if is_pinned else None
-        for srv in (self.socks_server, self.http_server):
-            srv.configure_routing(
-                connect_host_ipv4=c4,
-                connect_host_ipv6=c6,
-                resolver=resolver_servers,
-                system_dns_suffixes=suffixes,
-                plain_hostnames_via_system_dns=plain,
-                pinned_mode=is_pinned,
-            )
+        self.refresh_network()
 
         # Apply keepalive and auto-stop-without-hotspot transitions safely
         loop = self._loop
@@ -971,8 +979,8 @@ class ProxyApp:
             if not isinstance(patch, dict):
                 return {"ok": False, "message": "Invalid settings"}
             return self.apply_settings(patch)
-        if act == "add_home":
-            url = self.webui.create_profile_url()
+        if act == "open_shortcut":
+            url = ashell.shortcut_url()
             opened = ashell.open_url(url)
             return {"ok": True, "opened": opened, "url": url}
         if act == "check_update":
@@ -1004,219 +1012,234 @@ class ProxyApp:
         suspend_threshold = max(4.0, self.watchdog_interval * 2.0)
         wake_event = self._wake_event
 
-        while not stop_event.is_set():
-            woke_early = False
-            if wake_event is not None:
-                stop_wait = asyncio.create_task(stop_event.wait())
-                wake_wait = asyncio.create_task(wake_event.wait())
-                try:
-                    _, pending = await asyncio.wait(
+        stop_wait = asyncio.create_task(stop_event.wait())
+        wake_wait = asyncio.create_task(wake_event.wait()) if wake_event is not None else None
+        try:
+            while not stop_event.is_set():
+                woke_early = False
+                if wake_event is not None:
+                    if wake_wait is None or wake_wait.done():
+                        wake_wait = asyncio.create_task(wake_event.wait())
+                    await asyncio.wait(
                         (stop_wait, wake_wait),
                         timeout=self.watchdog_interval,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
-                    for t in pending:
-                        t.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                except BaseException:
-                    for t in (stop_wait, wake_wait):
-                        if not t.done():
-                            t.cancel()
-                    await asyncio.gather(stop_wait, wake_wait, return_exceptions=True)
-                    raise
-                if stop_event.is_set():
-                    return
-                if wake_event.is_set():
-                    wake_event.clear()
-                    woke_early = True
-            else:
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=self.watchdog_interval)
-                    return
-                except asyncio.TimeoutError:
-                    pass
-
-            now_wall = time.time()
-            wall_gap = now_wall - last_wall
-            suspended = wall_gap > suspend_threshold
-            last_wall = now_wall
-            if suspended:
-                logging.getLogger("socks5").info(
-                    "Detected iOS suspension (%.0fs); verifying listeners", wall_gap
-                )
-
-            # Refresh interfaces & async IPv6 reachability probe
-            ns, unprobed_v6 = self.refresh_network()
-            if unprobed_v6:
-                ok, err = await netinfo.probe_ipv6_connectivity(unprobed_v6, timeout=2.0)
-                self._ipv6_cache[unprobed_v6] = (ok, err)
-                if not ok:
-                    self._ipv6_failed_at[unprobed_v6] = time.monotonic()
+                    if stop_event.is_set():
+                        return
+                    if wake_event.is_set():
+                        wake_event.clear()
+                        woke_early = True
+                        wake_wait = None
                 else:
-                    self._ipv6_failed_at.pop(unprobed_v6, None)
-                ns, _ = self.refresh_network()
+                    await asyncio.wait(
+                        (stop_wait,),
+                        timeout=self.watchdog_interval,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if stop_event.is_set():
+                        return
 
-            # Auto-stop proxy & keepalive when Personal Hotspot turns off;
-            # resume automatically once Hotspot is back on and a-Shell is in foreground.
-            now_mono = time.monotonic()
-            with self._lock:
-                auto_stop = self.settings["auto_stop_without_hotspot"]
-                paused = self._paused_for_hotspot
-            hotspot_on = ns.proxy_iface_kind == "hotspot"
+                now_wall = time.time()
+                wall_gap = now_wall - last_wall
+                suspended = wall_gap > suspend_threshold
+                if suspended:
+                    logging.getLogger("socks5").info(
+                        "Detected iOS suspension (%.0fs); verifying listeners", wall_gap
+                    )
 
-            just_resumed = False
-            if not auto_stop:
+                # Refresh interfaces; only probe external IPv6 while proxy is active (never while paused).
+                ns, unprobed_v6 = self.refresh_network()
+
+                # Auto-stop proxy & keepalive when Personal Hotspot turns off;
+                # resume automatically once Hotspot is back on and a-Shell is in foreground.
+                now_mono = time.monotonic()
                 with self._lock:
-                    self._hotspot_lost_at = None
-                    self._waiting_for_foreground = False
-                if paused:
-                    if await self._resume_from_hotspot(reason="Auto-stop without Hotspot disabled"):
-                        misses["socks"] = misses["http"] = misses["wpad"] = 0
-                        just_resumed = True
-            elif not paused:
-                if hotspot_on:
+                    auto_stop = self.settings["auto_stop_without_hotspot"]
+                    paused = self._paused_for_hotspot
+                hotspot_on = ns.proxy_iface_kind == "hotspot"
+
+                just_resumed = False
+                if not auto_stop:
                     with self._lock:
                         self._hotspot_lost_at = None
-                else:
-                    should_pause = False
-                    with self._lock:
-                        if self._hotspot_lost_at is None:
-                            self._hotspot_lost_at = now_mono
-                        if (now_mono - self._hotspot_lost_at) >= self.hotspot_loss_grace:
-                            should_pause = True
-                    if should_pause:
-                        await self._pause_for_hotspot()
-                        misses["socks"] = misses["http"] = misses["wpad"] = 0
-            else:
-                if hotspot_on:
-                    fg = await asyncio.to_thread(self._check_foreground)
-                    if fg:
-                        with self._lock:
-                            self._waiting_for_foreground = False
-                        if await self._resume_from_hotspot():
+                        self._waiting_for_foreground = False
+                    if paused:
+                        if await self._resume_from_hotspot(reason="Auto-stop without Hotspot disabled"):
                             misses["socks"] = misses["http"] = misses["wpad"] = 0
                             just_resumed = True
+                elif not paused:
+                    if hotspot_on:
+                        with self._lock:
+                            self._hotspot_lost_at = None
+                    else:
+                        should_pause = False
+                        with self._lock:
+                            if self._hotspot_lost_at is None:
+                                self._hotspot_lost_at = now_mono
+                            if (now_mono - self._hotspot_lost_at) >= self.hotspot_loss_grace:
+                                should_pause = True
+                        if should_pause:
+                            await self._pause_for_hotspot()
+                            misses["socks"] = misses["http"] = misses["wpad"] = 0
+                else:
+                    if hotspot_on:
+                        fg = await asyncio.to_thread(self._check_foreground)
+                        if fg:
+                            with self._lock:
+                                self._waiting_for_foreground = False
+                            if await self._resume_from_hotspot():
+                                misses["socks"] = misses["http"] = misses["wpad"] = 0
+                                just_resumed = True
+                        else:
+                            with self._lock:
+                                self._waiting_for_foreground = True
                     else:
                         with self._lock:
-                            self._waiting_for_foreground = True
-                else:
-                    with self._lock:
-                        self._waiting_for_foreground = False
+                            self._waiting_for_foreground = False
 
-            # Probe listeners immediately after suspension/wake, otherwise every 6 seconds
-            now_mono = time.monotonic()
-            if not suspended and not woke_early and (now_mono - last_probe) < 6.0:
-                continue
-            last_probe = now_mono
-            threshold = 1 if suspended else 2
+                with self._lock:
+                    paused_now = self._paused_for_hotspot
 
-            with self._lock:
-                paused_now = self._paused_for_hotspot
+                if unprobed_v6 and not paused_now and not just_resumed:
+                    ok, err = await netinfo.probe_ipv6_connectivity(unprobed_v6, timeout=2.0)
+                    self._record_ipv6_probe(unprobed_v6, ok, err)
+                    self.refresh_network()
 
-            if not paused_now and not just_resumed:
-                checks = [
-                    ("socks", self.settings["socks_port"], self.socks_server.restart),
-                    ("http", self.settings["http_port"], self.http_server.restart),
-                ]
-                for name, port, restart_coro in checks:
-                    ok = await asyncio.to_thread(_probe_tcp_port, self.listen_bind, port, 1.0)
-                    if ok:
-                        misses[name] = 0
-                    else:
-                        misses[name] += 1
-                        if misses[name] >= threshold:
-                            lock = self._pause_lock
-                            assert lock is not None
-                            async with lock:
-                                with self._lock:
-                                    if self._paused_for_hotspot:
-                                        misses[name] = 0
-                                        continue
-                                try:
-                                    await restart_coro()
-                                    misses[name] = 0
-                                    with self._lock:
-                                        self._recoveries += 1
-                                    logging.getLogger("socks5").info("Recovered %s listener on port %d", name, port)
-                                except OSError as e:
-                                    logging.getLogger("socks5").error("Failed to recover %s listener: %s", name, e)
+                # Probe listeners immediately after suspension/wake, otherwise every 6 seconds
+                now_mono = time.monotonic()
+                if suspended or woke_early or (now_mono - last_probe) >= 6.0:
+                    last_probe = now_mono
+                    threshold = 1 if suspended else 2
 
-                wpad_ok = await asyncio.to_thread(_probe_tcp_port, self.listen_bind, self.settings["wpad_port"], 1.0)
-                if wpad_ok:
-                    misses["wpad"] = 0
-                else:
-                    misses["wpad"] += 1
-                    if misses["wpad"] >= threshold:
-                        lock = self._pause_lock
-                        assert lock is not None
-                        async with lock:
-                            with self._lock:
-                                skip_wpad = self._paused_for_hotspot
-                            if skip_wpad:
-                                misses["wpad"] = 0
+                    if not paused_now and not just_resumed:
+                        checks = [
+                            ("socks", self.settings["socks_port"], self.socks_server.restart),
+                            ("http", self.settings["http_port"], self.http_server.restart),
+                        ]
+                        for name, port, restart_coro in checks:
+                            ok = await asyncio.to_thread(_probe_tcp_port, self.listen_bind, port, 1.0)
+                            if ok:
+                                misses[name] = 0
                             else:
-                                try:
-                                    await asyncio.to_thread(self.wpad_server.restart)
-                                    misses["wpad"] = 0
+                                misses[name] += 1
+                                if misses[name] >= threshold:
+                                    lock = self._pause_lock
+                                    assert lock is not None
+                                    async with lock:
+                                        with self._lock:
+                                            if self._paused_for_hotspot:
+                                                misses[name] = 0
+                                                continue
+                                        try:
+                                            await restart_coro()
+                                            misses[name] = 0
+                                            with self._lock:
+                                                self._recoveries += 1
+                                            logging.getLogger("socks5").info("Recovered %s listener on port %d", name, port)
+                                        except OSError as e:
+                                            logging.getLogger("socks5").error("Failed to recover %s listener: %s", name, e)
+
+                        wpad_ok = await asyncio.to_thread(_probe_tcp_port, self.listen_bind, self.settings["wpad_port"], 1.0)
+                        if wpad_ok:
+                            misses["wpad"] = 0
+                        else:
+                            misses["wpad"] += 1
+                            if misses["wpad"] >= threshold:
+                                lock = self._pause_lock
+                                assert lock is not None
+                                async with lock:
                                     with self._lock:
-                                        self._recoveries += 1
-                                    logging.getLogger("socks5").info("Recovered WPAD listener")
-                                except OSError as e:
-                                    logging.getLogger("socks5").error("Failed to recover WPAD listener: %s", e)
+                                        skip_wpad = self._paused_for_hotspot
+                                    if skip_wpad:
+                                        misses["wpad"] = 0
+                                    else:
+                                        try:
+                                            await asyncio.to_thread(self.wpad_server.restart)
+                                            misses["wpad"] = 0
+                                            with self._lock:
+                                                self._recoveries += 1
+                                            logging.getLogger("socks5").info("Recovered WPAD listener")
+                                        except OSError as e:
+                                            logging.getLogger("socks5").error("Failed to recover WPAD listener: %s", e)
+
+                last_wall = time.time()
+        finally:
+            for t in (stop_wait, wake_wait):
+                if t is not None and not t.done():
+                    t.cancel()
+            pending = [t for t in (stop_wait, wake_wait) if t is not None]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     async def _stdin_command_loop(self, stop_event: asyncio.Event) -> None:
-        """Interactive terminal commands while Web UI runs in a-Shell."""
-        lines_q: queue.Queue[str | None] = queue.Queue()
+        """Interactive terminal commands while Web UI runs in a-Shell (event-driven, zero polling)."""
+        loop = asyncio.get_running_loop()
+        lines_q: asyncio.Queue[str | None] = asyncio.Queue()
+
+        def _deliver(val: str | None) -> None:
+            try:
+                loop.call_soon_threadsafe(lines_q.put_nowait, val)
+            except RuntimeError:
+                pass
 
         def _reader() -> None:
             while not stop_event.is_set():
                 try:
                     line = sys.stdin.readline()
                 except (OSError, ValueError):
-                    lines_q.put(None)
+                    _deliver(None)
                     return
                 if not line:
-                    lines_q.put(None)
+                    _deliver(None)
                     return
-                lines_q.put(line)
+                _deliver(line)
 
         threading.Thread(target=_reader, daemon=True, name="stdin").start()
-        while not stop_event.is_set():
-            try:
-                item = lines_q.get_nowait()
-            except queue.Empty:
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=0.25)
+        stop_wait = asyncio.create_task(stop_event.wait())
+        try:
+            while not stop_event.is_set():
+                get_task = asyncio.create_task(lines_q.get())
+                done, _ = await asyncio.wait(
+                    (stop_wait, get_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if stop_wait in done:
+                    if not get_task.done():
+                        get_task.cancel()
+                        await asyncio.gather(get_task, return_exceptions=True)
                     return
-                except asyncio.TimeoutError:
+                item = get_task.result()
+                if item is None:
+                    # EOF (e.g. non-interactive Shortcut launch): keep running until stopped via UI or signal.
+                    await stop_wait
+                    return
+                word = item.strip().lower()
+                if not word:
+                    # Ignore blank lines (Shortcuts' Execute Command can emit one).
                     continue
-            if item is None:
-                # EOF (e.g. non-interactive Shortcut launch): keep running until stopped via UI or signal.
-                await stop_event.wait()
-                return
-            word = item.strip().lower()
-            if not word:
-                # Ignore blank lines (Shortcuts' Execute Command can emit one).
-                continue
-            if word in ("q", "quit", "exit", "stop"):
-                stop_event.set()
-                return
-            if word == "ui":
-                if not self._reopen_ui():
-                    print("Dashboard URL:", self.webui.url(), flush=True)
-            elif word == "status":
-                self.webui.mark_ui_closed()
-                print(self.render_banner(), flush=True)
-            elif word == "copy":
-                self.webui.mark_ui_closed()
-                pac = self.urls()["pac"]
-                if ashell.copy(pac):
-                    print("Copied PAC URL:", pac, flush=True)
+                if word in ("q", "quit", "exit", "stop"):
+                    stop_event.set()
+                    return
+                if word == "ui":
+                    if not self._reopen_ui():
+                        print("Dashboard URL:", self.webui.url(), flush=True)
+                elif word == "status":
+                    self.webui.mark_ui_closed()
+                    print(self.render_banner(), flush=True)
+                elif word == "copy":
+                    self.webui.mark_ui_closed()
+                    pac = self.urls()["pac"]
+                    if ashell.copy(pac):
+                        print("Copied PAC URL:", pac, flush=True)
+                    else:
+                        print("PAC URL:", pac, flush=True)
                 else:
-                    print("PAC URL:", pac, flush=True)
-            else:
-                print("Commands: ui, status, copy, quit", flush=True)
+                    print("Commands: ui, status, copy, quit", flush=True)
+        finally:
+            if not stop_wait.done():
+                stop_wait.cancel()
+                await asyncio.gather(stop_wait, return_exceptions=True)
 
     async def run(self) -> int:
         self._loop = asyncio.get_running_loop()
@@ -1231,21 +1254,16 @@ class ProxyApp:
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
 
-        # Initial network detection & optional async IPv6 probe
+        # Initial network detection; skip external IPv6 probe if starting paused without Hotspot
         ns, unprobed_v6 = self.refresh_network()
-        if unprobed_v6:
-            ok, err = await netinfo.probe_ipv6_connectivity(unprobed_v6, timeout=2.0)
-            self._ipv6_cache[unprobed_v6] = (ok, err)
-            if not ok:
-                self._ipv6_failed_at[unprobed_v6] = time.monotonic()
-            else:
-                self._ipv6_failed_at.pop(unprobed_v6, None)
-            ns, _ = self.refresh_network()
-
         start_paused = (
             self.settings["auto_stop_without_hotspot"]
             and ns.proxy_iface_kind != "hotspot"
         )
+        if unprobed_v6 and not start_paused:
+            ok, err = await netinfo.probe_ipv6_connectivity(unprobed_v6, timeout=2.0)
+            self._record_ipv6_probe(unprobed_v6, ok, err)
+            ns, _ = self.refresh_network()
 
         if start_paused:
             with self._lock:

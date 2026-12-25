@@ -1,19 +1,19 @@
-"""Lightweight BariStore-style local Web UI and control API for iOS-SOCKS-Server.
+"""Lightweight iOS Settings-style local Web UI and control API for iOS-SOCKS-Server.
 
 Security model (matches BariStore's `web.py`):
 - Listens only on `127.0.0.1:<port>`.
 - Every dashboard/API route requires a random 128-bit hex path key (`/<key>/...`).
 - Checks `Host` header against `127.0.0.1:<port>` / `localhost:<port>` to prevent
   DNS rebinding.
-- One-time Home Screen `.mobileconfig` download tokens live under `/profile/<tok>/`
-  for 120 seconds so Safari can fetch the configuration profile.
-- Uses `ThreadingHTTPServer` with `HTTP/1.0`, short socket timeouts, and ignores
-  normal client-dropped socket errors from WKWebView.
+- Uses an interruptible `ThreadingHTTPServer` (`socketpair` + `selectors`) so
+  idle servers incur zero periodic wakeups while shutting down immediately.
 """
 
+import functools
 import json
 import logging
 import os
+import selectors
 import socket
 import threading
 import time
@@ -23,12 +23,112 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import VERSION, ashell, home, qr
+from . import VERSION, qr
 
 logger = logging.getLogger("webui")
 
 HEAD_WAIT = 15
 DROPPED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout)
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_qr_svg(target: str) -> str:
+    return qr.to_svg(target)
+
+
+class InterruptibleThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that blocks with zero idle polling via a local socketpair."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate: bool = True) -> None:
+        self._wake_lock = threading.Lock()
+        self._wake_r: socket.socket | None = None
+        self._wake_w: socket.socket | None = None
+        self._stop_requested = False
+        self._served_done = threading.Event()
+        self._served_done.set()
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+        try:
+            r, w = socket.socketpair()
+            r.setblocking(False)
+            w.setblocking(False)
+            self._wake_r = r
+            self._wake_w = w
+        except OSError:
+            self._wake_r = None
+            self._wake_w = None
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        with self._wake_lock:
+            wake_r = self._wake_r
+            if wake_r is None:
+                use_fallback = True
+            else:
+                use_fallback = False
+                self._served_done.clear()
+
+        if use_fallback:
+            super().serve_forever(poll_interval=poll_interval)
+            return
+
+        selector = selectors.DefaultSelector()
+        try:
+            selector.register(self, selectors.EVENT_READ)
+            selector.register(wake_r, selectors.EVENT_READ)
+            while not self._stop_requested:
+                try:
+                    ready = selector.select()
+                except (OSError, ValueError):
+                    if self._stop_requested:
+                        break
+                    raise
+                if self._stop_requested:
+                    break
+                for key, _ in ready:
+                    if key.fileobj is wake_r:
+                        try:
+                            wake_r.recv(64)
+                        except OSError:
+                            pass
+                        if self._stop_requested:
+                            break
+                    elif key.fileobj is self:
+                        self._handle_request_noblock()
+        finally:
+            try:
+                selector.close()
+            except Exception:
+                pass
+            self._served_done.set()
+
+    def shutdown(self) -> None:
+        with self._wake_lock:
+            self._stop_requested = True
+            wake_w = self._wake_w
+            use_fallback = self._wake_r is None
+        if use_fallback:
+            super().shutdown()
+            return
+        if wake_w is not None:
+            try:
+                wake_w.send(b"\x01")
+            except OSError:
+                pass
+        self._served_done.wait(timeout=5.0)
+
+    def server_close(self) -> None:
+        super().server_close()
+        with self._wake_lock:
+            wake_r, self._wake_r = self._wake_r, None
+            wake_w, self._wake_w = self._wake_w, None
+        for sock in (wake_r, wake_w):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
 
 def pick_port(preferred: int | None = None) -> int:
@@ -50,7 +150,6 @@ def pick_port(preferred: int | None = None) -> int:
         p = 49200 + int.from_bytes(os.urandom(2), "big") % 12000
         if p != 62078 and _free(p):
             return p
-    # Let OS pick an ephemeral port
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
@@ -92,41 +191,119 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <style>
 :root {
   --bg: #F2F2F7; --card: #FFFFFF; --text: #0B0D12; --muted: #6C6C73;
-  --line: #DCDCE2; --chip: #EDEDF2; --track: #D1D1D6;
-  --acc: #15337F; --btn: #15337F; --btn-hi: #1F45A6; --soft: #E7ECF8;
+  --line: #DCDCE2; --chip: #E9E9EF; --track: #D1D1D6; --press: #E5E5EA;
+  --acc: #15337F; --btn: #15337F; --soft: #E7ECF8;
   --good: #1F9D55; --good-bg: #E6F7EE;
   --warn: #B86B00; --warn-bg: #FFF4E5;
   --bad: #D93025; --bad-bg: #FDECEB;
+  --ic-connect: #0A84FF; --ic-settings: #636366;
+  --chev: #B0B0B8;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0C0C10; --card: #1B1B20; --text: #F4F4F7; --muted: #9A9AA3;
-    --line: #2E2E35; --chip: #26262C; --track: #3A3A42;
-    --acc: #97AFFF; --btn: #3456D4; --btn-hi: #4166E4; --soft: #1D2649;
-    --good: #3BCB79; --good-bg: #132B1E;
-    --warn: #F0A43A; --warn-bg: #2D210E;
-    --bad: #FF6159; --bad-bg: #321615;
+    --bg: #000000; --card: #1C1C1E; --text: #F5F5F7; --muted: #8E8E93;
+    --line: #2C2C2E; --chip: #1C1C1E; --track: #39393D; --press: #2C2C2E;
+    --acc: #8CA8FF; --btn: #3456D4; --soft: #1B2544;
+    --good: #34C759; --good-bg: #0F2918;
+    --warn: #FF9F0A; --warn-bg: #2C1F0A;
+    --bad: #FF453A; --bad-bg: #321312;
+    --ic-connect: #0A84FF; --ic-settings: #636366;
+    --chev: #5A5A60;
   }
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html { background: var(--bg); -webkit-text-size-adjust: 100%; touch-action: manipulation; }
-body {
-  margin: 0; background: var(--bg); color: var(--text);
+html, body {
+  margin: 0; height: 100%; background: var(--bg); color: var(--text);
   font: 15px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
-  -webkit-font-smoothing: antialiased;
-  padding: calc(12px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
+  -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased;
+  touch-action: manipulation; overflow: hidden;
 }
-main { max-width: 600px; margin: 0 auto; }
-header { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 4px 4px 12px; }
+
+/* iOS Settings Stack Drill-Down */
+.Stack {
+  height: 100dvh;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 100%;
+  grid-template-rows: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x mandatory;
+  overscroll-behavior-x: none;
+  scrollbar-width: none;
+}
+.Stack::-webkit-scrollbar { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .Stack { scroll-behavior: smooth; }
+}
+.Stack-view {
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+  overflow: hidden;
+}
+.Stack-viewContent {
+  width: 100%; height: 100%;
+  background: var(--bg); color: var(--text);
+  overflow-y: auto; -webkit-overflow-scrolling: touch;
+  outline: none;
+}
+@supports (animation-timeline: view()) {
+  .Stack-viewContent {
+    animation: stack-parallax linear both;
+    animation-timeline: view(inline);
+    animation-range: exit 0% exit 100%;
+  }
+  @keyframes stack-parallax {
+    to { transform: translateX(30%); filter: brightness(0.84); }
+  }
+}
+
+.page-body {
+  max-width: 600px; margin: 0 auto;
+  padding: calc(10px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
+}
+.sub-body {
+  max-width: 600px; margin: 0 auto;
+  padding: 6px calc(16px + env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
+}
+
+/* Sticky Submenu Navigation Bar */
+.nav-bar {
+  position: sticky; top: 0; z-index: 10;
+  background: var(--bg);
+  border-bottom: 0.5px solid var(--line);
+  padding: calc(8px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 10px calc(8px + env(safe-area-inset-left));
+}
+.nav-bar-inner {
+  max-width: 600px; margin: 0 auto;
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 6px;
+}
+.nav-bar h2 {
+  margin: 0; font-size: 17px; font-weight: 650; text-align: center;
+  letter-spacing: -0.01em; white-space: nowrap;
+}
+button.back {
+  justify-self: start; display: inline-flex; align-items: center; gap: 2px;
+  background: transparent; color: var(--acc); padding: 6px 8px 6px 4px;
+  font-size: 16px; font-weight: 500; border-radius: 8px;
+}
+button.back svg { width: 20px; height: 20px; flex: none; }
+
+header.home-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 10px; margin: 4px 4px 12px;
+}
 h1 { margin: 0; font-size: 28px; font-weight: 750; letter-spacing: -0.02em; }
-.ver { font-size: 13px; color: var(--muted); font-weight: 500; }
+.ver { font-size: 13px; color: var(--muted); font-weight: 500; white-space: nowrap; }
+
 .banner {
   display: none; padding: 10px 14px; border-radius: 12px; margin-bottom: 12px;
-  background: var(--warn-bg); color: var(--warn); font-weight: 600; font-size: 14px;
+  background: var(--warn-bg); color: var(--warn); font-weight: 600; font-size: 13.5px;
 }
 .banner.show { display: block; }
-.pills { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+
+.pills { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 14px; }
 .pill {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 6px 11px; border-radius: 999px; font-size: 13px; font-weight: 600;
@@ -135,52 +312,86 @@ h1 { margin: 0; font-size: 28px; font-weight: 750; letter-spacing: -0.02em; }
 .pill.good { background: var(--good-bg); color: var(--good); }
 .pill.warn { background: var(--warn-bg); color: var(--warn); }
 .pill.bad { background: var(--bad-bg); color: var(--bad); }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: none; }
-.sec { margin: 16px 0 6px 6px; font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+
+.sec {
+  margin: 16px 0 6px 8px; font-size: 12px; font-weight: 650;
+  text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted);
+}
+.sec.first { margin-top: 8px; }
 .card { background: var(--card); border-radius: 14px; overflow: hidden; }
 .row {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 12px 14px; position: relative;
 }
-.row + .row::before {
+.row + .row::before, .nav-row + .nav-row::before {
   content: ""; position: absolute; top: 0; left: 14px; right: 0; height: 0.5px; background: var(--line);
 }
+.nav-row + .nav-row::before { left: 56px; }
+.row.dim .label, .row.dim .sub { opacity: 0.52; }
 .row-col { flex: 1; min-width: 0; }
 .label { font-size: 15px; font-weight: 550; }
-.sub { font-size: 13px; color: var(--muted); margin-top: 2px; }
+.sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; line-height: 1.35; }
+
+/* iOS Settings Disclosure Rows */
+a.nav-row {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px 14px; position: relative;
+  text-decoration: none; color: inherit; cursor: pointer;
+}
+a.nav-row:active { background: var(--press); }
+.ic-badge {
+  width: 30px; height: 30px; border-radius: 7.5px; flex: none;
+  display: flex; align-items: center; justify-content: center; color: #FFFFFF;
+}
+.ic-badge.connect { background: var(--ic-connect); }
+.ic-badge.settings { background: var(--ic-settings); }
+.ic-badge svg { width: 18px; height: 18px; display: block; }
+.chev { width: 16px; height: 16px; color: var(--chev); flex: none; }
+
+/* Tap-to-copy Address Rows */
+.copy-row { cursor: pointer; }
+.copy-row:active { background: var(--press); }
 code.addr {
-  display: block; font: 13.5px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: var(--acc); margin-top: 2px; word-break: break-all;
+  display: block; font: 12.5px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--acc); margin-top: 2px; overflow-wrap: anywhere;
   -webkit-user-select: text; user-select: text;
 }
+
 button {
-  font: inherit; border: 0; cursor: pointer; border-radius: 10px;
-  padding: 7px 12px; font-weight: 600; font-size: 14px;
+  font: inherit; border: 0; cursor: pointer; border-radius: 9px;
+  padding: 7px 11px; font-weight: 600; font-size: 13.5px;
   background: var(--soft); color: var(--acc); flex: none;
 }
 button:active { opacity: 0.72; }
+button:disabled { opacity: 0.5; cursor: default; }
+button.cp { padding: 6px 10px; font-size: 12.5px; border-radius: 8px; }
 button.primary { background: var(--btn); color: #FFFFFF; }
-button.danger { background: var(--bad-bg); color: var(--bad); width: 100%; padding: 12px; font-size: 15px; }
-.stats-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1px; background: var(--line); }
-.stat { background: var(--card); padding: 12px 14px; }
+button.danger { background: var(--bad-bg); color: var(--bad); width: 100%; padding: 12px; font-size: 15px; border-radius: 14px; }
+
+.stats-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.5px; background: var(--line); }
+.stat { background: var(--card); padding: 11px 14px; }
 .stat-k { font-size: 12px; color: var(--muted); font-weight: 550; }
-.stat-v { font-size: 20px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.stat-v { font-size: 19px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
 .seg {
-  display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
-  background: var(--chip); padding: 3px; border-radius: 10px; width: 100%;
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px;
+  background: var(--bg); padding: 3px; border-radius: 10px; width: 100%;
 }
 .seg.two { grid-template-columns: repeat(2, 1fr); }
+.seg button {
+  background: transparent; color: var(--muted); padding: 7px 6px;
+  border-radius: 8px; font-size: 13px; font-weight: 600;
+}
+.seg button.on { background: var(--card); color: var(--text); }
+
 .qr-wrap { display: flex; flex-direction: column; align-items: center; padding: 14px; gap: 10px; }
 .qr-box {
-  width: 196px; height: 196px; padding: 8px; border-radius: 14px; background: #FFFFFF;
+  width: 192px; height: 192px; padding: 8px; border-radius: 14px; background: #FFFFFF;
   border: 1px solid var(--line); display: flex; align-items: center; justify-content: center;
 }
 .qr-box img { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
-.seg button {
-  background: transparent; color: var(--muted); padding: 7px 6px;
-  border-radius: 8px; font-size: 13.5px; font-weight: 600;
-}
-.seg button.on { background: var(--card); color: var(--text); }
+
 .switch {
   position: relative; width: 48px; height: 28px; flex: none; display: inline-block;
 }
@@ -195,185 +406,260 @@ button.danger { background: var(--bad-bg); color: var(--bad); width: 100%; paddi
 }
 .switch input:checked + .slider { background: var(--good); }
 .switch input:checked + .slider::after { transform: translateX(20px); }
+
 .input-row { display: flex; gap: 8px; width: 100%; margin-top: 6px; }
 input[type="text"] {
-  flex: 1; min-width: 0; font: 14px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+  flex: 1; min-width: 0; font: 13.5px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
   padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line);
   background: var(--bg); color: var(--text);
 }
 .logs {
   padding: 10px 14px; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
   color: var(--muted); white-space: pre-wrap; word-break: break-word;
-  max-height: 150px; overflow-y: auto; -webkit-user-select: text; user-select: text;
+  max-height: 130px; overflow-y: auto; border-top: 0.5px solid var(--line);
+  -webkit-user-select: text; user-select: text;
 }
-.hint { margin: 8px 6px 0; font-size: 12.5px; color: var(--muted); line-height: 1.45; }
+.hint { margin: 8px 8px 0; font-size: 12.5px; color: var(--muted); line-height: 1.4; }
 .toast {
   position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom));
   transform: translateX(-50%) translateY(16px);
-  background: #1C1C1E; color: #FFFFFF; padding: 10px 16px; border-radius: 999px;
-  font-size: 14px; font-weight: 600; opacity: 0; pointer-events: none;
-  transition: opacity 0.2s, transform 0.2s; z-index: 20; white-space: nowrap;
+  background: #2C2C2E; color: #FFFFFF; padding: 9px 16px; border-radius: 999px;
+  font-size: 13.5px; font-weight: 600; opacity: 0; pointer-events: none;
+  transition: opacity 0.2s, transform 0.2s; z-index: 30; white-space: nowrap;
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 .closed-view { display: none; text-align: center; padding: 64px 20px; }
 .closed-view.show { display: block; }
-main.hidden { display: none; }
+.Stack.hidden { display: none; }
 </style>
 </head>
 <body>
-<main id="app">
-  <header>
-    <h1>SOCKS5 Proxy</h1>
-    <span class="ver" id="ver">v--</span>
-  </header>
+<div class="Stack" id="stack">
+  <!-- Root View: Home -->
+  <div class="Stack-view" id="view-home" data-route="home">
+    <div class="Stack-viewContent" tabindex="-1">
+      <div class="page-body">
+        <header class="home-head">
+          <h1>SOCKS5 Proxy</h1>
+          <span class="ver" id="ver">v--</span>
+        </header>
 
-  <div class="banner" id="reconn" role="status">Reconnecting to proxy…</div>
-  <div class="banner" id="pause-banner" role="status"></div>
+        <div class="banner" id="reconn" role="status">Reconnecting to proxy…</div>
+        <div class="banner" id="pause-banner" role="status"></div>
 
-  <div class="pills">
-    <span class="pill good" id="pill-status"><span class="dot"></span><span id="status-txt">Running</span></span>
-    <span class="pill" id="pill-keepalive"><span class="dot"></span><span id="ka-txt">Keepalive…</span></span>
-    <span class="pill" id="pill-net"><span id="net-txt">Detecting network…</span></span>
-    <span class="pill" id="pill-ts" style="display:none"><span id="ts-txt">Tailscale</span></span>
+        <div class="pills">
+          <span class="pill good" id="pill-status"><span class="dot"></span><span id="status-txt">Running</span></span>
+          <span class="pill" id="pill-keepalive"><span class="dot"></span><span id="ka-txt">Keepalive…</span></span>
+          <span class="pill" id="pill-net"><span id="net-txt">Detecting network…</span></span>
+          <span class="pill" id="pill-ts" style="display:none"><span id="ts-txt">Tailscale</span></span>
+        </div>
+
+        <div class="sec first">Live Traffic</div>
+        <section class="card">
+          <div class="stats-grid">
+            <div class="stat"><div class="stat-k">Download</div><div class="stat-v" id="st-in">0.00 Mbps</div></div>
+            <div class="stat"><div class="stat-k">Upload</div><div class="stat-v" id="st-out">0.00 Mbps</div></div>
+            <div class="stat"><div class="stat-k">Active Connections</div><div class="stat-v" id="st-conn">0</div></div>
+            <div class="stat"><div class="stat-k">Total Transferred</div><div class="stat-v" id="st-tot">0.00 MB</div></div>
+          </div>
+          <div class="logs" id="logs" style="display:none"></div>
+        </section>
+
+        <div class="sec">Menu</div>
+        <section class="card">
+          <a class="nav-row" href="#connect" data-drill="connect" id="nav-connect">
+            <span class="ic-badge connect" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor"/></svg>
+            </span>
+            <div class="row-col">
+              <div class="label">Connect Devices</div>
+              <div class="sub" id="menu-connect-sub">Clash Mi QR, PAC &amp; Proxy</div>
+            </div>
+            <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+          </a>
+          <a class="nav-row" href="#settings" data-drill="settings" id="nav-settings">
+            <span class="ic-badge settings" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            </span>
+            <div class="row-col">
+              <div class="label">Settings</div>
+              <div class="sub" id="menu-settings-sub">Keepalive, Routing, Shortcut &amp; Updates</div>
+            </div>
+            <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+          </a>
+        </section>
+
+        <div style="margin-top:16px">
+          <button type="button" class="danger" onclick="stopProxy()">Stop Proxy</button>
+        </div>
+        <p class="hint" id="foot-hint">You can switch apps or lock your phone while Keepalive is active.</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Detached Submenu Templates (mounted into .Stack on drill-down, preserved across visits) -->
+<div hidden>
+  <!-- Submenu: Connect Devices -->
+  <div class="Stack-view" id="view-connect" data-route="connect">
+    <div class="Stack-viewContent" tabindex="-1">
+      <div class="nav-bar">
+        <div class="nav-bar-inner">
+          <button type="button" class="back" aria-label="Back to SOCKS5 Proxy">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+            <span>Back</span>
+          </button>
+          <h2>Connect Devices</h2>
+          <span></span>
+        </div>
+      </div>
+      <div class="sub-body">
+        <div class="sec first">Clash Mi Setup</div>
+        <section class="card">
+          <div class="qr-wrap">
+            <div class="seg two" role="group" aria-label="Clash Mi QR Mode">
+              <button type="button" id="qr-clash" class="on" onclick="setQrMode('clash')">Scan in Clash Mi</button>
+              <button type="button" id="qr-page" onclick="setQrMode('page')">1-Click Page (Camera)</button>
+            </div>
+            <div class="qr-box"><img id="qr-img" alt="Clash Mi QR Code"></div>
+            <div class="sub" id="qr-hint" style="text-align:center">In Clash Mi tap + › Scan QR Code to import the YAML profile directly.</div>
+          </div>
+          <div class="row copy-row" onclick="copyText('clash-yaml')">
+            <div class="row-col">
+              <div class="label">Clash Mi Profile URL</div>
+              <code class="addr" id="clash-yaml">--</code>
+            </div>
+            <button type="button" class="cp" onclick="event.stopPropagation();copyText('clash-yaml')">Copy</button>
+          </div>
+          <div class="row copy-row" onclick="copyText('clash-page')">
+            <div class="row-col">
+              <div class="label">1-Click Setup Page (All OS)</div>
+              <code class="addr" id="clash-page">--</code>
+            </div>
+            <button type="button" class="cp" onclick="event.stopPropagation();copyText('clash-page')">Copy</button>
+          </div>
+        </section>
+
+        <div class="sec">Manual Proxy &amp; PAC</div>
+        <section class="card">
+          <div class="row copy-row" onclick="copyText('pac-url')">
+            <div class="row-col">
+              <div class="label">PAC URL (Recommended)</div>
+              <code class="addr" id="pac-url">--</code>
+            </div>
+            <button type="button" class="cp" onclick="event.stopPropagation();copyText('pac-url')">Copy</button>
+          </div>
+          <div class="row copy-row" onclick="copyText('socks-addr')">
+            <div class="row-col">
+              <div class="label">SOCKS5 Proxy</div>
+              <code class="addr" id="socks-addr">--</code>
+            </div>
+            <button type="button" class="cp" onclick="event.stopPropagation();copyText('socks-addr')">Copy</button>
+          </div>
+          <div class="row copy-row" onclick="copyText('http-addr')">
+            <div class="row-col">
+              <div class="label">HTTP Proxy (Android / Fallback)</div>
+              <code class="addr" id="http-addr">--</code>
+            </div>
+            <button type="button" class="cp" onclick="event.stopPropagation();copyText('http-addr')">Copy</button>
+          </div>
+        </section>
+        <p class="hint" id="net-hint">Tap any address to copy. Works before or after joining Personal Hotspot.</p>
+      </div>
+    </div>
   </div>
 
-  <div class="sec">Connect Devices</div>
-  <section class="card">
-    <div class="row">
-      <div class="row-col">
-        <div class="label">PAC URL (Recommended)</div>
-        <code class="addr" id="pac-url">--</code>
+  <!-- Submenu: Settings -->
+  <div class="Stack-view" id="view-settings" data-route="settings">
+    <div class="Stack-viewContent" tabindex="-1">
+      <div class="nav-bar">
+        <div class="nav-bar-inner">
+          <button type="button" class="back" aria-label="Back to SOCKS5 Proxy">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+            <span>Back</span>
+          </button>
+          <h2>Settings</h2>
+          <span></span>
+        </div>
       </div>
-      <button type="button" onclick="copyText('pac-url')">Copy</button>
-    </div>
-    <div class="row">
-      <div class="row-col">
-        <div class="label">SOCKS5 Proxy</div>
-        <code class="addr" id="socks-addr">--</code>
-      </div>
-      <button type="button" onclick="copyText('socks-addr')">Copy</button>
-    </div>
-    <div class="row">
-      <div class="row-col">
-        <div class="label">HTTP Proxy (Android / Fallback)</div>
-        <code class="addr" id="http-addr">--</code>
-      </div>
-      <button type="button" onclick="copyText('http-addr')">Copy</button>
-    </div>
-  </section>
-  <p class="hint" id="net-hint">Start anytime—before or after connecting devices to Personal Hotspot.</p>
+      <div class="sub-body">
+        <div class="sec first">Power &amp; Keepalive</div>
+        <section class="card">
+          <div class="row">
+            <div class="row-col">
+              <div class="label">Background Keepalive</div>
+              <div class="sub" id="ka-sub">Silent mixed audio keeps proxy alive in background</div>
+            </div>
+            <label class="switch" aria-label="Background Keepalive">
+              <input type="checkbox" id="opt-ka" onchange="saveSetting({keepalive: this.checked})">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="row">
+            <div class="row-col">
+              <div class="label">Auto-Stop Without Hotspot</div>
+              <div class="sub" id="hs-auto-sub">Pause when Hotspot turns off; resume in foreground</div>
+            </div>
+            <label class="switch" aria-label="Auto-Stop Without Hotspot">
+              <input type="checkbox" id="opt-hs-auto" onchange="saveSetting({auto_stop_without_hotspot: this.checked})">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </section>
 
-  <div class="sec">Clash Mi (1-Click Setup)</div>
-  <section class="card">
-    <div class="qr-wrap">
-      <div class="seg two" role="group" aria-label="Clash Mi QR Mode">
-        <button type="button" id="qr-page" class="on" onclick="setQrMode('page')">1-Click Page (Camera)</button>
-        <button type="button" id="qr-clash" onclick="setQrMode('clash')">Scan in Clash Mi</button>
-      </div>
-      <div class="qr-box"><img id="qr-img" alt="Clash Mi QR Code" src="api/qr?kind=page"></div>
-      <div class="sub" id="qr-hint" style="text-align:center">Scan with any camera (or open the URL on desktop) for 1-click Clash Mi install.</div>
-    </div>
-    <div class="row">
-      <div class="row-col">
-        <div class="label">1-Click Setup Page (All OS)</div>
-        <code class="addr" id="clash-page">--</code>
-      </div>
-      <button type="button" onclick="copyText('clash-page')">Copy</button>
-    </div>
-    <div class="row">
-      <div class="row-col">
-        <div class="label">Clash Mi Profile URL</div>
-        <code class="addr" id="clash-yaml">--</code>
-      </div>
-      <button type="button" onclick="copyText('clash-yaml')">Copy</button>
-    </div>
-  </section>
+        <div class="sec">Network &amp; Routing</div>
+        <section class="card">
+          <div class="row" style="flex-direction:column;align-items:stretch">
+            <div class="label">Outgoing Routing</div>
+            <div class="seg" role="group" aria-label="Outgoing Routing" style="margin-top:6px">
+              <button type="button" id="rt-auto" onclick="saveSetting({outgoing_routing:'auto'})">Auto</button>
+              <button type="button" id="rt-system" onclick="saveSetting({outgoing_routing:'system'})">System</button>
+              <button type="button" id="rt-pinned" onclick="saveSetting({outgoing_routing:'pinned'})">Pinned</button>
+            </div>
+            <div class="sub" id="rt-sub">Auto pins cellular on shared Wi-Fi; uses iOS routing on Hotspot.</div>
+          </div>
+          <div class="row" id="row-vpn">
+            <div class="row-col">
+              <div class="label">Use Phone VPN (Pinned Mode)</div>
+              <div class="sub">Route through non-Tailscale VPN when pinned</div>
+            </div>
+            <label class="switch" aria-label="Use Phone VPN">
+              <input type="checkbox" id="opt-vpn" onchange="saveSetting({use_phone_vpn: this.checked})">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="row" style="flex-direction:column;align-items:stretch">
+            <div class="label">Tailscale Subnet Routes</div>
+            <div class="sub">CIDRs sent through proxy (e.g. 192.168.1.0/24)</div>
+            <div class="input-row">
+              <input type="text" id="opt-routes" placeholder="192.168.1.0/24, 10.0.0.0/24" autocomplete="off" autocapitalize="off" spellcheck="false">
+              <button type="button" class="primary" onclick="saveRoutes()">Save</button>
+            </div>
+          </div>
+        </section>
 
-  <div class="sec">Live Traffic</div>
-  <section class="card">
-    <div class="stats-grid">
-      <div class="stat"><div class="stat-k">Download</div><div class="stat-v" id="st-in">0.00 Mbps</div></div>
-      <div class="stat"><div class="stat-k">Upload</div><div class="stat-v" id="st-out">0.00 Mbps</div></div>
-      <div class="stat"><div class="stat-k">Active Connections</div><div class="stat-v" id="st-conn">0</div></div>
-      <div class="stat"><div class="stat-k">Total Transferred</div><div class="stat-v" id="st-tot">0.00 MB</div></div>
-    </div>
-    <div class="logs" id="logs" style="display:none"></div>
-  </section>
-
-  <div class="sec">Settings</div>
-  <section class="card">
-    <div class="row">
-      <div class="row-col">
-        <div class="label">Background Keepalive</div>
-        <div class="sub" id="ka-sub">Silent mixed audio keeps a-Shell running behind apps &amp; lock screen</div>
-      </div>
-      <label class="switch" aria-label="Background Keepalive">
-        <input type="checkbox" id="opt-ka" onchange="saveSetting({keepalive: this.checked})">
-        <span class="slider"></span>
-      </label>
-    </div>
-    <div class="row">
-      <div class="row-col">
-        <div class="label">Auto-Stop Without Hotspot</div>
-        <div class="sub" id="hs-auto-sub">Stop proxy &amp; keepalive when Personal Hotspot turns off; resume automatically when Hotspot is on in foreground</div>
-      </div>
-      <label class="switch" aria-label="Auto-Stop Without Hotspot">
-        <input type="checkbox" id="opt-hs-auto" onchange="saveSetting({auto_stop_without_hotspot: this.checked})">
-        <span class="slider"></span>
-      </label>
-    </div>
-    <div class="row" style="flex-direction:column;align-items:stretch">
-      <div class="label">Outgoing Routing</div>
-      <div class="seg" role="group" aria-label="Outgoing Routing">
-        <button type="button" id="rt-auto" onclick="saveSetting({outgoing_routing:'auto'})">Auto</button>
-        <button type="button" id="rt-system" onclick="saveSetting({outgoing_routing:'system'})">System</button>
-        <button type="button" id="rt-pinned" onclick="saveSetting({outgoing_routing:'pinned'})">Pinned</button>
-      </div>
-      <div class="sub" id="rt-sub">Auto pins only on shared Wi-Fi; uses iOS routing on Personal Hotspot.</div>
-    </div>
-    <div class="row">
-      <div class="row-col">
-        <div class="label">Use Phone VPN (Pinned Mode)</div>
-        <div class="sub">Route through active non-Tailscale VPN when pinned</div>
-      </div>
-      <label class="switch" aria-label="Use Phone VPN">
-        <input type="checkbox" id="opt-vpn" onchange="saveSetting({use_phone_vpn: this.checked})">
-        <span class="slider"></span>
-      </label>
-    </div>
-    <div class="row" style="flex-direction:column;align-items:stretch">
-      <div class="label">Tailscale Subnet Routes</div>
-      <div class="sub">Optional CIDRs sent through proxy in PAC (e.g. 192.168.1.0/24)</div>
-      <div class="input-row">
-        <input type="text" id="opt-routes" placeholder="192.168.1.0/24, 10.0.0.0/24" autocomplete="off" autocapitalize="off" spellcheck="false">
-        <button type="button" class="primary" onclick="saveRoutes()">Save</button>
+        <div class="sec">Shortcut &amp; Updates</div>
+        <section class="card">
+          <div class="row">
+            <div class="row-col">
+              <div class="label" id="sc-label">iOS Shortcut</div>
+              <div class="sub" id="sc-sub">1-tap launch &amp; auto Personal Hotspot</div>
+            </div>
+            <button type="button" id="sc-btn" onclick="openShortcut()">Add</button>
+          </div>
+          <div class="row">
+            <div class="row-col">
+              <div class="label">Check for Update</div>
+              <div class="sub" id="upd-sub">Check GitHub for a newer version</div>
+            </div>
+            <button type="button" id="upd-btn" onclick="checkUpdate()">Check</button>
+          </div>
+        </section>
+        <p class="hint" id="settings-foot"></p>
       </div>
     </div>
-  </section>
-
-  <div class="sec">Tools</div>
-  <section class="card">
-    <div class="row">
-      <div class="row-col">
-        <div class="label">Add to Home Screen</div>
-        <div class="sub" id="home-sub">1-tap icon via profile (Settings › Profile Downloaded › Install)</div>
-      </div>
-      <button type="button" onclick="addHome()">Install</button>
-    </div>
-    <div class="row">
-      <div class="row-col">
-        <div class="label">Check for Update</div>
-        <div class="sub" id="upd-sub">Check GitHub for a newer version</div>
-      </div>
-      <button type="button" id="upd-btn" onclick="checkUpdate()">Check</button>
-    </div>
-  </section>
-
-  <div style="margin-top:16px">
-    <button type="button" class="danger" onclick="stopProxy()">Stop Proxy</button>
   </div>
-  <p class="hint" id="foot-hint">You can switch apps or lock your phone while Keepalive is active.</p>
-</main>
+</div>
 
 <div class="closed-view" id="closed">
   <h2>Proxy Stopped</h2>
@@ -383,30 +669,255 @@ main.hidden { display: none; }
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
+const stack = document.getElementById('stack');
+const homeView = document.getElementById('view-home');
+const subViews = {
+  connect: document.getElementById('view-connect'),
+  settings: document.getElementById('view-settings'),
+};
+const staging = subViews.connect.parentElement;
+
+let activeRoute = 'home';
+let currentDepth = 0;
+let navTarget = null;
 let toastTimer = null;
 let failCount = 0;
 let stopped = false;
 let routesDirty = false;
 let pendingUpdate = false;
-let qrMode = 'page';
+let qrMode = 'clash';
 let lastQrPayload = '';
+let lastState = null;
+let pollTimer = null;
+let polling = false;
+const returnFocus = new WeakMap();
 
-function setQrMode(mode) {
-  qrMode = mode === 'clash' ? 'clash' : 'page';
-  document.getElementById('qr-page').classList.toggle('on', qrMode === 'page');
-  document.getElementById('qr-clash').classList.toggle('on', qrMode === 'clash');
-  document.getElementById('qr-hint').textContent = qrMode === 'page'
-    ? 'Scan with any camera (or open the URL on desktop) for 1-click Clash Mi install.'
-    : 'In Clash Mi tap + › Scan QR Code to import the YAML profile directly.';
-  lastQrPayload = '';
-  poll();
+const elCache = Object.create(null);
+function $(id) { return elCache[id] || (elCache[id] = document.getElementById(id)); }
+function setText(id, val) { const el = $(id); if (el && el.textContent !== val) el.textContent = val; }
+function setClass(id, val) { const el = $(id); if (el && el.className !== val) el.className = val; }
+function setChecked(id, val) { const el = $(id); if (el && el.checked !== val) el.checked = val; }
+function setDisplay(id, val) { const el = $(id); if (el && el.style.display !== val) el.style.display = val; }
+
+function routeFromHash() {
+  const h = (location.hash || '').replace(/^#/, '');
+  return h === 'connect' || h === 'settings' ? h : 'home';
 }
 
-const routesInput = document.getElementById('opt-routes');
+function activeViewEl() {
+  return activeRoute === 'home' ? homeView : subViews[activeRoute];
+}
+
+function mountSubView(route) {
+  const view = subViews[route];
+  if (!view) return null;
+  for (const [name, v] of Object.entries(subViews)) {
+    if (name !== route && v.parentElement === stack) {
+      v.removeAttribute('inert');
+      staging.appendChild(v);
+    }
+  }
+  if (view.parentElement !== stack) {
+    stack.appendChild(view);
+  }
+  return view;
+}
+
+function onActiveViewChanged(currentView) {
+  if (!currentView) return;
+  const route = currentView.dataset.route || 'home';
+  if (navTarget && route !== navTarget) return;
+  if (navTarget === route) navTarget = null;
+  const focusWasInStack = stack.contains(document.activeElement);
+
+  activeRoute = route;
+  for (const child of [...stack.children]) {
+    if (child === currentView) {
+      child.removeAttribute('inert');
+    } else if (route === 'home' && child !== homeView) {
+      child.removeAttribute('inert');
+      staging.appendChild(child);
+    } else {
+      child.setAttribute('inert', '');
+    }
+  }
+
+  if (route === 'home' && currentDepth > 0) {
+    currentDepth = 0;
+    history.back();
+  } else if (route === 'home' && location.hash) {
+    history.replaceState({ depth: 0, route: 'home' }, '', location.pathname + location.search);
+  }
+
+  const titles = { home: 'SOCKS5 Proxy', connect: 'Connect Devices', settings: 'Settings' };
+  const title = titles[route] || 'SOCKS5 Proxy';
+  if (document.title !== title) document.title = title;
+
+  if (lastState) {
+    renderRoute(lastState, route);
+  }
+  schedulePoll();
+
+  const stored = returnFocus.get(currentView);
+  if (stored && stored.isConnected && stack.contains(stored)) {
+    stored.focus({ preventScroll: true });
+    returnFocus.delete(currentView);
+  } else if (route !== 'home') {
+    const backBtn = currentView.querySelector('.back');
+    if (backBtn) backBtn.focus({ preventScroll: true });
+  } else if (focusWasInStack && !currentView.contains(document.activeElement)) {
+    const content = currentView.querySelector('.Stack-viewContent');
+    if (content) content.focus({ preventScroll: true });
+  }
+}
+
+function drillDown(route, triggerEl) {
+  const view = mountSubView(route);
+  if (!view) return;
+  if (triggerEl) returnFocus.set(homeView, triggerEl);
+  if (lastState) renderRoute(lastState, route);
+  const content = view.querySelector('.Stack-viewContent');
+  if (content) content.scrollTop = 0;
+
+  navTarget = route;
+  currentDepth = 1;
+  history.pushState({ depth: 1, route }, '', '#' + route);
+  activeRoute = route;
+  stack.scrollTo({ left: stack.clientWidth, behavior: 'auto' });
+  if (!('onscrollsnapchange' in HTMLElement.prototype)) {
+    setTimeout(() => {
+      if (navTarget === route && Math.round(stack.scrollLeft / Math.max(1, stack.clientWidth)) === 1) {
+        onActiveViewChanged(view);
+      }
+    }, 360);
+  }
+}
+
+function goBack() {
+  if (activeRoute === 'home') return;
+  navTarget = 'home';
+  if (currentDepth > 0) {
+    history.back();
+  } else {
+    history.replaceState({ depth: 0, route: 'home' }, '', location.pathname + location.search);
+    stack.scrollTo({ left: 0, behavior: 'auto' });
+    if (!('onscrollsnapchange' in HTMLElement.prototype)) {
+      setTimeout(() => {
+        if (navTarget === 'home' && Math.round(stack.scrollLeft / Math.max(1, stack.clientWidth)) === 0) {
+          onActiveViewChanged(homeView);
+        }
+      }, 360);
+    }
+  }
+}
+
+stack.addEventListener('touchstart', () => { navTarget = null; }, { passive: true });
+stack.addEventListener('pointerdown', () => { navTarget = null; }, { passive: true });
+
+stack.addEventListener('click', (e) => {
+  if (e.target.closest('.back')) {
+    goBack();
+    return;
+  }
+  const link = e.target.closest('a[data-drill]');
+  if (!link || !stack.contains(link)) return;
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+  e.preventDefault();
+  drillDown(link.dataset.drill, link);
+});
+
+window.addEventListener('popstate', (event) => {
+  const route = (event.state && event.state.route) || routeFromHash();
+  currentDepth = (event.state && typeof event.state.depth === 'number') ? event.state.depth : 0;
+  navTarget = route;
+  if (route === 'home') {
+    if (Math.round(stack.scrollLeft / Math.max(1, stack.clientWidth)) !== 0) {
+      stack.scrollTo({ left: 0, behavior: 'auto' });
+    } else {
+      onActiveViewChanged(homeView);
+    }
+  } else {
+    const view = mountSubView(route);
+    if (lastState) renderRoute(lastState, route);
+    const toIdx = [...stack.children].indexOf(view);
+    const fromIdx = Math.round(stack.scrollLeft / Math.max(1, stack.clientWidth));
+    if (toIdx !== fromIdx) {
+      stack.scrollTo({ left: toIdx * stack.clientWidth, behavior: 'instant' });
+    }
+    onActiveViewChanged(view);
+  }
+});
+
+if ('onscrollsnapchange' in HTMLElement.prototype) {
+  stack.addEventListener('scrollsnapchange', (event) => {
+    if (event.snapTargetInline) onActiveViewChanged(event.snapTargetInline);
+  });
+} else {
+  const viewObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.intersectionRatio >= 0.98) {
+        onActiveViewChanged(entry.target);
+      }
+    }
+  }, { root: stack, threshold: 0.98 });
+  new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      for (const node of m.addedNodes) {
+        if (node.classList && node.classList.contains('Stack-view')) viewObserver.observe(node);
+      }
+      for (const node of m.removedNodes) {
+        if (node.classList && node.classList.contains('Stack-view')) viewObserver.unobserve(node);
+      }
+    }
+  }).observe(stack, { childList: true });
+  viewObserver.observe(homeView);
+}
+
+window.addEventListener('resize', () => {
+  const idx = activeRoute === 'home' ? 0 : 1;
+  stack.scrollTo({ left: idx * stack.clientWidth, behavior: 'instant' });
+});
+
+// Initialize route from URL hash (supports deep link / WKWebView reload)
+(function initNav() {
+  const initial = routeFromHash();
+  if (initial !== 'home') {
+    const view = mountSubView(initial);
+    currentDepth = 0;
+    history.replaceState({ depth: 0, route: initial }, '');
+    stack.scrollTo({ left: stack.clientWidth, behavior: 'instant' });
+    onActiveViewChanged(view);
+  } else {
+    history.replaceState({ depth: 0, route: 'home' }, '');
+    onActiveViewChanged(homeView);
+  }
+})();
+
+function setQrMode(mode) {
+  qrMode = mode === 'page' ? 'page' : 'clash';
+  $('qr-clash').classList.toggle('on', qrMode === 'clash');
+  $('qr-page').classList.toggle('on', qrMode === 'page');
+  setText('qr-hint', qrMode === 'clash'
+    ? 'In Clash Mi tap + › Scan QR Code to import the YAML profile directly.'
+    : 'Scan with any camera (or open the URL on desktop) for 1-click Clash Mi install.');
+  lastQrPayload = '';
+  if (lastState) updateQr(lastState);
+}
+
+function updateQr(s) {
+  if (activeRoute !== 'connect') return;
+  const payload = qrMode === 'clash' ? (s.urls.clash_yaml || '') : (s.urls.clash_page || '');
+  if (payload && payload !== lastQrPayload) {
+    lastQrPayload = payload;
+    $('qr-img').src = 'api/qr?kind=' + qrMode + '&v=' + encodeURIComponent(payload);
+  }
+}
+
+const routesInput = $('opt-routes');
 routesInput.addEventListener('input', () => { routesDirty = true; });
 
 function showToast(msg) {
-  const el = document.getElementById('toast');
+  const el = $('toast');
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(toastTimer);
@@ -435,7 +946,7 @@ async function postAction(payload) {
 }
 
 async function copyText(id) {
-  const text = document.getElementById(id).textContent;
+  const text = $(id).textContent;
   try {
     const res = await postAction({action: 'copy', text});
     if (res.ok) { showToast('Copied to clipboard'); return; }
@@ -468,26 +979,30 @@ async function saveRoutes() {
   await saveSetting({tailnet_routes: raw});
 }
 
-async function addHome() {
+async function openShortcut() {
   try {
-    const res = await postAction({action: 'add_home'});
+    const res = await postAction({action: 'open_shortcut'});
     if (res.ok) {
       if (res.opened) {
-        showToast('Opened in Safari — Allow & Install in Settings');
+        showToast('Opening Shortcuts…');
       } else if (res.url) {
-        window.location.href = res.url;
+        const a = document.createElement('a');
+        a.href = res.url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.click();
       }
     } else {
-      showToast(res.message || 'Could not create profile');
+      showToast(res.message || 'Could not open Shortcut');
     }
   } catch (e) {
-    showToast('Could not create profile');
+    showToast('Could not open Shortcut');
   }
 }
 
 async function checkUpdate() {
-  const btn = document.getElementById('upd-btn');
-  const sub = document.getElementById('upd-sub');
+  const btn = $('upd-btn');
+  const sub = $('upd-sub');
   if (pendingUpdate) {
     btn.disabled = true;
     sub.textContent = 'Downloading & installing update…';
@@ -539,182 +1054,211 @@ async function stopProxy() {
     return;
   }
   stopped = true;
-  document.getElementById('app').classList.add('hidden');
-  document.getElementById('closed').classList.add('show');
+  clearTimeout(pollTimer);
+  stack.classList.add('hidden');
+  $('closed').classList.add('show');
 }
 
-function render(s) {
-  document.getElementById('ver').textContent = 'v' + s.version + ' · ' + s.app_name;
+function renderHome(s) {
+  setText('ver', 'v' + s.version + ' · ' + s.app_name);
 
   const proxy = s.proxy || {};
   const paused = !!proxy.paused;
-  const statusPill = document.getElementById('pill-status');
-  const statusTxt = document.getElementById('status-txt');
-  const pauseBanner = document.getElementById('pause-banner');
   if (paused) {
-    statusPill.className = 'pill warn';
-    statusTxt.textContent = proxy.waiting_for_foreground
-      ? 'Paused · Open ' + s.app_name + ' to Resume'
-      : 'Paused · Waiting for Hotspot';
+    setClass('pill-status', 'pill warn');
+    setText('status-txt', proxy.waiting_for_foreground
+      ? 'Paused · Open ' + s.app_name
+      : 'Paused · Waiting for Hotspot');
     let bmsg = proxy.waiting_for_foreground
-      ? 'Personal Hotspot is active. Keep ' + s.app_name + ' in the foreground to resume proxy and keepalive.'
-      : 'Proxy and keepalive are paused because Personal Hotspot is off. Turn Hotspot on and open ' + s.app_name + ' to resume.';
-    if (proxy.last_error) {
-      bmsg += ' (Resume error: ' + proxy.last_error + ')';
-    }
-    pauseBanner.textContent = bmsg;
-    pauseBanner.classList.add('show');
+      ? 'Personal Hotspot is active. Keep ' + s.app_name + ' in the foreground to resume.'
+      : 'Proxy and keepalive are paused while Personal Hotspot is off.';
+    if (proxy.last_error) bmsg += ' (Resume error: ' + proxy.last_error + ')';
+    setText('pause-banner', bmsg);
+    $('pause-banner').classList.add('show');
   } else {
-    statusPill.className = 'pill good';
-    statusTxt.textContent = 'Running · ' + fmtUptime(s.stats.uptime_seconds);
-    pauseBanner.classList.remove('show');
+    setClass('pill-status', 'pill good');
+    setText('status-txt', 'Running · ' + fmtUptime(s.stats.uptime_seconds));
+    $('pause-banner').classList.remove('show');
   }
 
-  const kaPill = document.getElementById('pill-keepalive');
-  const kaTxt = document.getElementById('ka-txt');
-  const kaSub = document.getElementById('ka-sub');
   if (s.keepalive.active) {
-    kaPill.className = 'pill good';
-    kaTxt.textContent = 'Keepalive: Active';
-    kaSub.textContent = 'Silent mixed audio running' + (s.keepalive.restarts ? ' (' + s.keepalive.restarts + ' recoveries)' : '');
+    setClass('pill-keepalive', 'pill good');
+    setText('ka-txt', 'Keepalive: Active');
   } else if (paused && s.settings.keepalive) {
-    kaPill.className = 'pill warn';
-    kaTxt.textContent = 'Keepalive: Paused';
-    kaSub.textContent = 'Paused while Personal Hotspot is off — resumes automatically in foreground';
+    setClass('pill-keepalive', 'pill warn');
+    setText('ka-txt', 'Keepalive: Paused');
   } else if (s.keepalive.enabled) {
-    kaPill.className = 'pill warn';
-    kaTxt.textContent = 'Keepalive: Unavailable';
-    kaSub.textContent = s.keepalive.error || 'Only active on iOS (a-Shell / a-Shell mini)';
+    setClass('pill-keepalive', 'pill warn');
+    setText('ka-txt', 'Keepalive: Unavailable');
   } else {
-    kaPill.className = 'pill';
-    kaTxt.textContent = 'Keepalive: Off';
-    kaSub.textContent = 'iOS may suspend a-Shell in the background';
+    setClass('pill-keepalive', 'pill');
+    setText('ka-txt', 'Keepalive: Off');
   }
 
-  const netPill = document.getElementById('pill-net');
-  const netTxt = document.getElementById('net-txt');
   if (s.network.kind === 'hotspot') {
-    netPill.className = 'pill good';
-    netTxt.textContent = 'Hotspot · ' + s.network.proxy_host;
+    setClass('pill-net', 'pill good');
+    setText('net-txt', 'Hotspot · ' + s.network.proxy_host);
   } else if (s.network.kind === 'wifi') {
-    netPill.className = 'pill';
-    netTxt.textContent = 'Wi-Fi · ' + s.network.proxy_host;
+    setClass('pill-net', 'pill');
+    setText('net-txt', 'Wi-Fi · ' + s.network.proxy_host);
   } else {
-    netPill.className = 'pill warn';
-    netTxt.textContent = 'Waiting for Hotspot…';
+    setClass('pill-net', 'pill warn');
+    setText('net-txt', 'Waiting for Hotspot…');
   }
 
-  const tsPill = document.getElementById('pill-ts');
-  const tsTxt = document.getElementById('ts-txt');
   if (s.network.tailscale_iface) {
-    tsPill.style.display = 'inline-flex';
+    setDisplay('pill-ts', 'inline-flex');
     if (s.network.outgoing_routing === 'system') {
-      tsPill.className = 'pill good';
-      tsTxt.textContent = 'Tailscale ON';
+      setClass('pill-ts', 'pill good');
+      setText('ts-txt', 'Tailscale ON');
     } else {
-      tsPill.className = 'pill warn';
-      tsTxt.textContent = 'Tailscale (Pinned)';
+      setClass('pill-ts', 'pill warn');
+      setText('ts-txt', 'Tailscale (Pinned)');
     }
   } else {
-    tsPill.style.display = 'none';
+    setDisplay('pill-ts', 'none');
   }
 
-  document.getElementById('pac-url').textContent = s.urls.pac;
-  document.getElementById('socks-addr').textContent = s.urls.socks;
-  document.getElementById('http-addr').textContent = s.urls.http;
-  if (s.urls.clash_page) document.getElementById('clash-page').textContent = s.urls.clash_page;
-  if (s.urls.clash_yaml) document.getElementById('clash-yaml').textContent = s.urls.clash_yaml;
-  const qrPayload = qrMode === 'clash' ? (s.urls.clash_yaml || '') : (s.urls.clash_page || '');
-  if (qrPayload && qrPayload !== lastQrPayload) {
-    lastQrPayload = qrPayload;
-    document.getElementById('qr-img').src = 'api/qr?kind=' + qrMode + '&v=' + encodeURIComponent(qrPayload);
-  }
+  setText('st-in', s.stats.in_mbps.toFixed(2) + ' Mbps');
+  setText('st-out', s.stats.out_mbps.toFixed(2) + ' Mbps');
+  setText('st-conn', String(s.stats.connections));
+  setText('st-tot', fmtBytes(s.stats.total_bytes));
 
-  let hint = s.network.routing_label + ' · DNS: ' + (s.network.use_system_dns ? 'iOS system' : 'cellular custom');
-  if (s.network.recoveries > 0) hint += ' · ' + s.network.recoveries + ' socket recoveries';
-  document.getElementById('net-hint').textContent = hint;
-
-  document.getElementById('st-in').textContent = s.stats.in_mbps.toFixed(2) + ' Mbps';
-  document.getElementById('st-out').textContent = s.stats.out_mbps.toFixed(2) + ' Mbps';
-  document.getElementById('st-conn').textContent = String(s.stats.connections);
-  document.getElementById('st-tot').textContent = fmtBytes(s.stats.total_bytes);
-
-  const logsEl = document.getElementById('logs');
   if (s.stats.messages && s.stats.messages.length) {
-    logsEl.style.display = 'block';
-    logsEl.textContent = (s.stats.errors ? 'Errors: ' + s.stats.errors + '\n' : '') + s.stats.messages.slice(-5).join('\n');
+    setDisplay('logs', 'block');
+    setText('logs', (s.stats.errors ? 'Errors: ' + s.stats.errors + '\n' : '') + s.stats.messages.slice(-5).join('\n'));
   } else {
-    logsEl.style.display = 'none';
+    setDisplay('logs', 'none');
   }
 
-  document.getElementById('opt-ka').checked = !!s.settings.keepalive;
-  document.getElementById('opt-hs-auto').checked = !!s.settings.auto_stop_without_hotspot;
-  document.getElementById('opt-vpn').checked = !!s.settings.use_phone_vpn;
-  for (const m of ['auto', 'system', 'pinned']) {
-    document.getElementById('rt-' + m).classList.toggle('on', s.settings.outgoing_routing === m);
-  }
-  const rtSub = {
-    auto: 'Auto pins cellular on shared Wi-Fi; uses iOS routing on Hotspot (Tailscale works).',
-    system: 'iOS routes each connection (Personal Hotspot + Tailscale + normal VPNs).',
-    pinned: 'Binds every connection to cellular (or non-Tailscale VPN) even while on Wi-Fi.'
-  };
-  document.getElementById('rt-sub').textContent = rtSub[s.settings.outgoing_routing] || '';
-  if (!routesDirty && document.activeElement !== routesInput) {
-    routesInput.value = (s.settings.tailnet_routes || []).join(', ');
-  }
+  setText('menu-connect-sub', s.network.proxy_host + ' · Clash Mi QR, PAC & Proxy');
+  const rtName = s.settings.outgoing_routing.charAt(0).toUpperCase() + s.settings.outgoing_routing.slice(1);
+  const kaLbl = s.settings.keepalive ? 'Keepalive On' : 'Keepalive Off';
+  setText('menu-settings-sub', rtName + ' · ' + kaLbl + ' · Shortcut');
 }
 
-let polling = false;
+function renderConnect(s) {
+  setText('pac-url', s.urls.pac);
+  setText('socks-addr', s.urls.socks);
+  setText('http-addr', s.urls.http);
+  if (s.urls.clash_page) setText('clash-page', s.urls.clash_page);
+  if (s.urls.clash_yaml) setText('clash-yaml', s.urls.clash_yaml);
+  updateQr(s);
+  let hint = s.network.routing_label + ' · DNS: ' + (s.network.use_system_dns ? 'iOS system' : 'cellular custom');
+  if (s.network.recoveries > 0) hint += ' · ' + s.network.recoveries + ' recoveries';
+  setText('net-hint', hint);
+}
+
+function renderSettings(s) {
+  const paused = !!(s.proxy && s.proxy.paused);
+  if (s.keepalive.active) {
+    setText('ka-sub', 'Silent mixed audio running' + (s.keepalive.restarts ? ' (' + s.keepalive.restarts + ' recoveries)' : ''));
+  } else if (paused && s.settings.keepalive) {
+    setText('ka-sub', 'Paused while Hotspot is off — resumes in foreground');
+  } else if (s.keepalive.enabled) {
+    setText('ka-sub', s.keepalive.error || 'Only active on iOS (a-Shell / a-Shell mini)');
+  } else {
+    setText('ka-sub', 'iOS may suspend a-Shell in the background');
+  }
+
+  setChecked('opt-ka', !!s.settings.keepalive);
+  setChecked('opt-hs-auto', !!s.settings.auto_stop_without_hotspot);
+  setChecked('opt-vpn', !!s.settings.use_phone_vpn);
+  $('row-vpn').classList.toggle('dim', s.network.outgoing_routing !== 'pinned');
+
+  for (const m of ['auto', 'system', 'pinned']) {
+    $('rt-' + m).classList.toggle('on', s.settings.outgoing_routing === m);
+  }
+  const rtSub = {
+    auto: 'Pins cellular on shared Wi-Fi; uses iOS routing on Hotspot (Tailscale works).',
+    system: 'iOS routes each connection (Hotspot, Tailscale & VPNs).',
+    pinned: 'Binds outgoing traffic to cellular (or non-Tailscale VPN) even on Wi-Fi.'
+  };
+  setText('rt-sub', rtSub[s.settings.outgoing_routing] || '');
+  if (!routesDirty && document.activeElement !== routesInput) {
+    const val = (s.settings.tailnet_routes || []).join(', ');
+    if (routesInput.value !== val) routesInput.value = val;
+  }
+
+  const scApp = s.shortcut_label || s.app_name || 'a-Shell';
+  setText('sc-label', 'iOS Shortcut (' + scApp + ')');
+  setText('sc-sub', 'Turns on Personal Hotspot and launches proxy');
+  setText('settings-foot', 'iOS-SOCKS-Server v' + s.version + ' · ' + s.app_name + ' · ' + s.network.routing_label);
+}
+
+function renderRoute(s, route) {
+  if (route === 'home') renderHome(s);
+  else if (route === 'connect') renderConnect(s);
+  else if (route === 'settings') renderSettings(s);
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  if (stopped || document.hidden) return;
+  const interval = activeRoute === 'home' ? 1000 : 3000;
+  pollTimer = setTimeout(poll, interval);
+}
 
 async function poll() {
-  if (stopped || polling) return;
+  if (stopped || polling || document.hidden) return;
   polling = true;
+  clearTimeout(pollTimer);
   try {
-    const url = document.hidden ? 'api/state?hidden=1' : 'api/state';
-    const r = await fetch(url, {cache: 'no-store'});
+    const r = await fetch('api/state', {cache: 'no-store'});
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
+    if (document.hidden || stopped) return;
     failCount = 0;
-    document.getElementById('reconn').classList.remove('show');
-    render(data);
+    $('reconn').classList.remove('show');
+    lastState = data;
+    renderRoute(data, activeRoute);
   } catch (e) {
     failCount += 1;
-    if (failCount >= 2 && !stopped) {
-      document.getElementById('reconn').classList.add('show');
+    if (failCount >= 2 && !stopped && !document.hidden) {
+      $('reconn').classList.add('show');
     }
   } finally {
     polling = false;
+    schedulePoll();
   }
 }
 
-function sendHiddenBeacon(left) {
+function notifyHidden(left) {
   if (stopped) return;
-  try {
-    navigator.sendBeacon(left ? 'api/hidden?left=1' : 'api/hidden');
-  } catch (e) {}
+  const url = left ? 'api/hidden?left=1' : 'api/hidden';
+  if (!left && window.fetch) {
+    fetch(url, {method: 'POST', keepalive: true}).catch(() => {
+      try { navigator.sendBeacon(url); } catch (e) {}
+    });
+    return;
+  }
+  try { navigator.sendBeacon(url); } catch (e) {}
 }
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
-    sendHiddenBeacon(false);
+    clearTimeout(pollTimer);
+    notifyHidden(false);
     return;
   }
   poll();
 });
-window.addEventListener('pagehide', () => { sendHiddenBeacon(true); });
+window.addEventListener('pageshow', () => {
+  if (!document.hidden) poll();
+});
+window.addEventListener('pagehide', () => {
+  clearTimeout(pollTimer);
+  notifyHidden(true);
+});
 
 poll();
-setInterval(poll, 1000);
 </script>
 </body>
 </html>
 """
 
 
-class _DashboardServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
+class _DashboardServer(InterruptibleThreadingHTTPServer):
     def handle_error(self, request, client_address) -> None:
         import sys
         exc = sys.exc_info()[1]
@@ -762,10 +1306,14 @@ class WebUI:
         self._stopped = threading.Event()
         self._guard = threading.Lock()
         self._lock = threading.Lock()
-        self._profiles: dict[str, tuple[float, bytes]] = {}
         self._shown_at: float = 0.0
         self._hidden_since: float | None = None
+        self._last_ok_at: float = 0.0
         self._ui_open: bool = False
+        self._ping_req = (
+            "GET /%s/api/ping HTTP/1.0\r\nHost: 127.0.0.1:%d\r\n\r\n"
+            % (self.key, self.port)
+        ).encode("ascii")
 
     def mark_ui_opened(self) -> None:
         """Record that the dashboard was explicitly opened in a-Shell's browser."""
@@ -783,10 +1331,16 @@ class WebUI:
         with self._lock:
             return self._ui_open
 
+    def _record_ok(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._last_ok_at = now
+
     def _record_shown(self, *, mark_open: bool) -> None:
         now = time.monotonic()
         with self._lock:
             self._shown_at = now
+            self._last_ok_at = now
             self._hidden_since = None
             if mark_open:
                 self._ui_open = True
@@ -794,38 +1348,12 @@ class WebUI:
     def _record_hidden(self) -> None:
         now = time.monotonic()
         with self._lock:
+            self._last_ok_at = now
             if self._hidden_since is None:
                 self._hidden_since = now
 
     def url(self) -> str:
         return "http://127.0.0.1:%d/%s/" % (self.port, self.key)
-
-    def create_profile_url(self) -> str:
-        """Create a short-lived one-time URL for the Home Screen .mobileconfig."""
-        token = os.urandom(16).hex()
-        payload = home.build_profile()
-        now = time.monotonic()
-        with self._lock:
-            # Prune expired tokens
-            self._profiles = {
-                k: v for k, v in self._profiles.items() if now - v[0] < 180
-            }
-            self._profiles[token] = (now, payload)
-        return "http://127.0.0.1:%d/profile/%s/SOCKS5-Proxy.mobileconfig" % (
-            self.port,
-            token,
-        )
-
-    def _get_profile(self, token: str) -> bytes | None:
-        now = time.monotonic()
-        with self._lock:
-            entry = self._profiles.get(token)
-            if entry is None:
-                return None
-            if now - entry[0] > 180:
-                self._profiles.pop(token, None)
-                return None
-            return entry[1]
 
     def _make_handler(self):
         ui = self
@@ -873,27 +1401,13 @@ class WebUI:
                 return route, query
 
             def do_GET(self):
-                if self.path.startswith("/profile/") and self._check_host():
-                    parts = self.path.split("/")
-                    token = parts[2] if len(parts) > 2 else ""
-                    data = ui._get_profile(token)
-                    if data is None:
-                        self._send(404)
-                        return
-                    self._send(
-                        200,
-                        data,
-                        home.PROFILE_MIME,
-                        extra=[("Content-Disposition", 'attachment; filename="SOCKS5-Proxy.mobileconfig"')],
-                    )
-                    return
-
                 routed = self._route()
                 if routed is None:
                     return
                 route, query = routed
                 if route == "/":
                     ui.mark_ui_opened()
+                    ui._record_ok()
                     self._send(200, DASHBOARD_HTML, "text/html; charset=utf-8")
                 elif route == "/api/ping":
                     self._send(
@@ -908,17 +1422,20 @@ class WebUI:
                             ui._record_hidden()
                         else:
                             ui._record_shown(mark_open=True)
+                    else:
+                        ui._record_ok()
                     self._send(200, json.dumps(ui.get_state()), "application/json")
                 elif route == "/api/qr":
+                    ui._record_ok()
                     qs = urllib.parse.parse_qs(query)
-                    kind = (qs.get("kind") or ["page"])[0]
+                    kind = (qs.get("kind") or ["clash"])[0]
                     urls = ui.get_state().get("urls") or {}
-                    target = urls.get("clash_yaml") if kind == "clash" else urls.get("clash_page")
+                    target = urls.get("clash_page") if kind == "page" else urls.get("clash_yaml")
                     if not target:
                         self._send(404)
                         return
                     try:
-                        svg = qr.to_svg(str(target))
+                        svg = _cached_qr_svg(str(target))
                     except ValueError as e:
                         self._send(400, str(e))
                         return
@@ -965,6 +1482,7 @@ class WebUI:
                 if not isinstance(payload, dict):
                     self._send(400)
                     return
+                ui._record_ok()
                 try:
                     result = ui.on_action(payload)
                 except Exception as e:
@@ -985,6 +1503,8 @@ class WebUI:
         t = threading.Thread(target=_serve, daemon=True, name="webui")
         self._server = srv
         self._thread = t
+        with self._lock:
+            self._last_ok_at = 0.0
         t.start()
 
     def _stop_server_locked(self) -> None:
@@ -1060,7 +1580,8 @@ class WebUI:
         """Detect iOS suspension & foreground resumes fast, rebuild reclaimed sockets,
         and reopen a-Shell's internalbrowser if WKWebView went blank white."""
         last_wall = time.time()
-        last_probe = time.monotonic()
+        last_loop_mono = time.monotonic()
+        last_probe = last_loop_mono
         last_fg_poll = 0.0
         misses = 0
         prev_fg: bool | None = None
@@ -1068,12 +1589,15 @@ class WebUI:
         fg_since: float | None = None
         pending_check = False
         check_started: float | None = None
+        wake_origin: float | None = None
+        last_bg_at: float | None = None
 
         while not self._stopped.wait(self.watch_tick):
             now_wall = time.time()
             now_mono = time.monotonic()
             suspended = (now_wall - last_wall) > self.suspend_gap
             woke_now = False
+            verified_this_tick = False
 
             if suspended:
                 logger.info(
@@ -1082,6 +1606,7 @@ class WebUI:
                 )
                 if not self.answers(timeout=0.5):
                     self._restart_with_retry()
+                verified_this_tick = True
                 misses = 0
                 last_probe = time.monotonic()
                 fg_since = None
@@ -1089,11 +1614,12 @@ class WebUI:
                 if self.is_ui_open():
                     pending_check = True
                     check_started = None
+                    wake_origin = last_loop_mono
 
-            # Poll iOS foreground state immediately on wake/pending check, otherwise every fg_poll_interval.
+            # Poll iOS foreground state immediately on suspension/init, otherwise every fg_poll_interval.
+            # (Do NOT spin at watch_tick while pending_check waits in background.)
             if self._foreground_probe is not None and (
                 suspended
-                or pending_check
                 or prev_fg is None
                 or (now_mono - last_fg_poll) >= self.fg_poll_interval
             ):
@@ -1102,7 +1628,7 @@ class WebUI:
                 now_mono = last_fg_poll
                 if cur_fg:
                     if prev_fg is False:
-                        if not self.answers(timeout=0.5):
+                        if not verified_this_tick and not self.answers(timeout=0.5):
                             self._restart_with_retry()
                         misses = 0
                         last_probe = time.monotonic()
@@ -1111,11 +1637,14 @@ class WebUI:
                         if self.is_ui_open():
                             pending_check = True
                             check_started = None
+                            if wake_origin is None:
+                                wake_origin = last_bg_at if last_bg_at is not None else now_mono
                     elif fg_since is None:
                         fg_since = now_mono
                 else:
                     fg_since = None
                     check_started = None
+                    last_bg_at = now_mono
                 prev_fg = cur_fg
             elif self._foreground_probe is None:
                 cur_fg = True
@@ -1125,11 +1654,15 @@ class WebUI:
             if woke_now:
                 self._notify_wake()
 
-            # Periodic loopback health probe (handles silent socket reclamation without a big wall jump).
+            # Periodic loopback health probe (skipped if real authenticated traffic just succeeded).
             now_mono = time.monotonic()
             if not suspended and (now_mono - last_probe) >= self.probe_interval:
                 last_probe = now_mono
-                if self.answers(timeout=1.0):
+                with self._lock:
+                    recent_ok = (now_mono - self._last_ok_at) < self.probe_interval
+                if recent_ok:
+                    misses = 0
+                elif self.answers(timeout=1.0):
                     misses = 0
                 else:
                     misses += 1
@@ -1140,6 +1673,7 @@ class WebUI:
                         if self.is_ui_open():
                             pending_check = True
                             check_started = None
+                            wake_origin = now_mono
 
             # If user dismissed internalbrowser back to CUI while a-Shell stayed in foreground,
             # stop expecting the dashboard to stay open across future app switches.
@@ -1164,31 +1698,36 @@ class WebUI:
                 if not self.is_ui_open() or self._on_reopen is None:
                     pending_check = False
                     check_started = None
+                    wake_origin = None
                 elif cur_fg:
                     now_mono = time.monotonic()
                     if check_started is None:
                         check_started = now_mono
+                    origin = wake_origin if wake_origin is not None else check_started
                     with self._lock:
                         shown_at = self._shown_at
-                    if shown_at >= check_started:
+                    if shown_at >= origin:
                         pending_check = False
                         check_started = None
+                        wake_origin = None
                     elif (now_mono - check_started) >= self.page_wait:
-                        wait_origin = check_started
                         pending_check = False
                         check_started = None
+                        wake_origin = None
                         if not self._stopped.is_set():
                             if not self.answers(timeout=0.5):
                                 self._restart_with_retry()
                             with self._lock:
                                 still_open = self._ui_open
                                 shown_now = self._shown_at
-                            if not self._stopped.is_set() and still_open and shown_now < wait_origin:
+                            if not self._stopped.is_set() and still_open and shown_now < origin:
                                 cur_fg = self._check_foreground()
                                 prev_fg = cur_fg
                                 if not cur_fg:
                                     fg_since = None
+                                    last_bg_at = time.monotonic()
                                     pending_check = True
+                                    wake_origin = last_bg_at
                                 else:
                                     logger.info("Dashboard silent after foreground resume; reopening Web UI")
                                     try:
@@ -1202,16 +1741,14 @@ class WebUI:
 
             # Update after checks so a slow probe/restart never looks like an iOS suspension.
             last_wall = time.time()
+            last_loop_mono = time.monotonic()
 
     def answers(self, timeout: float = 1.5) -> bool:
         try:
-            with socket.create_connection(("127.0.0.1", self.port), timeout=timeout) as s:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(timeout)
-                req = (
-                    "GET /%s/api/ping HTTP/1.0\r\nHost: 127.0.0.1:%d\r\n\r\n"
-                    % (self.key, self.port)
-                ).encode("ascii")
-                s.sendall(req)
+                s.connect(("127.0.0.1", self.port))
+                s.sendall(self._ping_req)
                 return s.recv(16).startswith(b"HTTP/1.0 200")
         except OSError:
             return False

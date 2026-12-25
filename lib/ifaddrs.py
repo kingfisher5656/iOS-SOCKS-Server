@@ -144,6 +144,38 @@ def get_interfaces():
     return interfaces
 
 
+def get_active_ip_interfaces():
+    """Fast path returning only IFF_UP IPv4/IPv6 interfaces without decoding dstaddr."""
+    ifaddr_p = POINTER(Ifaddrs)()
+    ctypes.set_errno(0)
+    ret = libc.getifaddrs(byref(ifaddr_p))
+    if ret < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, "getifaddrs failed (errno=%d)" % err)
+
+    interfaces = []
+    head = ifaddr_p
+    af_inet = socket.AF_INET
+    af_inet6 = socket.AF_INET6
+    try:
+        while ifaddr_p:
+            ifaddr = ifaddr_p.contents
+            flags = ifaddr.ifa_flags
+            addr_p = ifaddr.ifa_addr
+            if (flags & IFF_UP) and addr_p:
+                sa_len, sa_family = cast(addr_p, POINTER(c_ubyte * 2)).contents
+                if sa_len and (sa_family == af_inet or sa_family == af_inet6):
+                    name = ifaddr.ifa_name.decode("utf-8", "replace") if ifaddr.ifa_name else ""
+                    addr = get_sockaddr(addr_p)
+                    netmask = get_sockaddr(ifaddr.ifa_netmask) if sa_family == af_inet else None
+                    interfaces.append(Interface(name, flags, addr, netmask, None))
+            ifaddr_p = ifaddr.ifa_next
+    finally:
+        if head:
+            libc.freeifaddrs(head)
+    return interfaces
+
+
 if __name__ == "__main__":
     for iface in get_interfaces():
         print(iface)

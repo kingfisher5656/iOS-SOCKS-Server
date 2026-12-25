@@ -1,10 +1,10 @@
 """Comprehensive test suite for iOS-SOCKS-Server (a-Shell, keepalive, proxy core, Web UI, installer)."""
 
 import asyncio
+import ctypes
 import io
 import json
 import os
-import plistlib
 import socket
 import struct
 import subprocess
@@ -23,7 +23,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import socks5
-from lib import BRANCH, VERSION, ashell, awake, clashmi, home, ifaddrs, netinfo, qr, state, status, updater, validate, webui
+from lib import BRANCH, VERSION, ashell, awake, clashmi, ifaddrs, netinfo, qr, state, status, updater, validate, webui
 from lib.http_proxy_server import AsyncHTTPProxyHandler
 from lib.proxy_server import AsyncProxyServer, CustomSourceAddressResolver, SplitAddressResolver
 from lib.socks5_server import AsyncSocks5Handler, SOCKS_VERSION, Socks5AddressType, UdpForwarder
@@ -42,6 +42,8 @@ def _mk_iface(name: str, family: int, addr: str, mask: str | None = None, flags:
 class TestValidateAndState(unittest.TestCase):
     def test_validate_repo(self):
         validate.check(ROOT)
+        # Compatibility placeholder kept so older updaters (pre-2.0.4-dev.3) pass validate.py
+        self.assertTrue(os.path.isfile(os.path.join(ROOT, "lib", "home.py")))
 
     def test_remove_tree_nested(self):
         base = tempfile.mkdtemp(prefix="iossocks_test_")
@@ -102,27 +104,41 @@ class TestValidateAndState(unittest.TestCase):
             state.remove_tree(tmp)
 
 
-class TestHomeProfile(unittest.TestCase):
-    def test_profile_and_png(self):
+class TestShortcutAndDashboard(unittest.TestCase):
+    def test_shortcut_url_matches_ashell_variant(self):
         old = os.environ.get("APPNAME")
         try:
             os.environ["APPNAME"] = "a-Shell-mini"
-            raw = home.build_profile()
-            parsed = plistlib.loads(raw)
-            clip = parsed["PayloadContent"][0]
-            self.assertEqual(clip["PayloadType"], "com.apple.webClip.managed")
-            self.assertEqual(clip["URL"], "ashellmini://socks5")
-            self.assertTrue(clip["FullScreen"])
-            self.assertTrue(clip["Icon"].startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(ashell.shortcut_url(), ashell.SHORTCUT_URL_ASHELL_MINI)
+            self.assertEqual(ashell.shortcut_app_label(), "a-Shell mini")
 
             os.environ["APPNAME"] = "a-Shell"
-            parsed2 = plistlib.loads(home.build_profile())
-            self.assertEqual(parsed2["PayloadContent"][0]["URL"], "ashellplus://socks5")
+            self.assertEqual(ashell.shortcut_url(), ashell.SHORTCUT_URL_ASHELL)
+            self.assertEqual(ashell.shortcut_app_label(), "a-Shell")
         finally:
             if old is None:
                 os.environ.pop("APPNAME", None)
             else:
                 os.environ["APPNAME"] = old
+
+    def test_dashboard_decluttered_layout_and_defaults(self):
+        html = webui.DASHBOARD_HTML
+        # Home screen links to Connect Devices and Settings submenus; Live Traffic is on Home
+        self.assertIn('id="view-home"', html)
+        self.assertIn('id="view-connect"', html)
+        self.assertIn('id="view-settings"', html)
+        self.assertIn('href="#connect"', html)
+        self.assertIn('href="#settings"', html)
+        # Scan in Clash Mi is selected by default
+        self.assertIn('id="qr-clash" class="on"', html)
+        self.assertIn("let qrMode = 'clash';", html)
+        # Add to Home Screen profile removed; iOS Shortcut link added
+        self.assertNotIn("add_home", html)
+        self.assertNotIn("mobileconfig", html)
+        self.assertIn("open_shortcut", html)
+        self.assertIn("iOS Shortcut", html)
+        # Hidden page does not keep polling
+        self.assertIn("if (stopped || polling || document.hidden) return;", html)
 
 
 class TestKeepAlive(unittest.TestCase):
@@ -221,6 +237,35 @@ class TestKeepAlive(unittest.TestCase):
         with mock.patch.object(probe2, "_on_main", return_value=(False, None)):
             self.assertIs(probe2.is_foreground(), False)
 
+    def test_uikit_worker_thread_reused(self):
+        probe = awake._UIKitAppState()
+        probe._loaded = True
+        probe._unavailable = False
+        probe._lib = mock.MagicMock()
+        probe._lib.objc_autoreleasePoolPush.return_value = 1
+        probe._lib.objc_autoreleasePoolPop.return_value = None
+        probe._lib.sel_registerName.return_value = 7
+        probe._ns_invocation_cls = 0x2000
+
+        def fake_call(restype, obj, selector, *args):
+            if selector == "getReturnValue:":
+                addr = args[0][1]
+                ctypes.c_long.from_address(addr).value = 0
+                return None
+            return 0x3000
+
+        probe._call = fake_call
+        ok1, val1 = probe._on_main(0x1000, "applicationState", ctypes.c_long, timeout=1.0)
+        worker1 = probe._worker
+        ok2, val2 = probe._on_main(0x1000, "applicationState", ctypes.c_long, timeout=1.0)
+        worker2 = probe._worker
+        self.assertTrue(ok1)
+        self.assertEqual(val1, 0)
+        self.assertTrue(ok2)
+        self.assertEqual(val2, 0)
+        self.assertIsNotNone(worker1)
+        self.assertIs(worker1, worker2)
+
 
 class TestNetInfo(unittest.TestCase):
     def test_real_ifaddrs_runs(self):
@@ -304,6 +349,27 @@ utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
         ns = netinfo.detect_network(interfaces=parsed)
         self.assertEqual(ns.proxy_host, "172.20.10.1")
         self.assertEqual(ns.tailscale_iface, "utun4")
+
+    def test_netinfo_skips_route_probe_on_hotspot_and_single_wifi(self):
+        with mock.patch.object(netinfo, "_route_local_ipv4", side_effect=AssertionError("should not probe route")):
+            # 1) Hotspot active alongside multiple Wi-Fi interfaces
+            ns1 = netinfo.detect_network(
+                interfaces=[
+                    _mk_iface("bridge100", socket.AF_INET, "172.20.10.1", "255.255.255.240"),
+                    _mk_iface("en0", socket.AF_INET, "192.168.1.10", "255.255.255.0"),
+                    _mk_iface("en2", socket.AF_INET, "192.168.2.10", "255.255.255.0"),
+                ]
+            )
+            self.assertEqual(ns1.proxy_iface_kind, "hotspot")
+            # 2) Single unambiguous Wi-Fi interface
+            ns2 = netinfo.detect_network(
+                interfaces=[
+                    _mk_iface("en0", socket.AF_INET, "192.168.1.10", "255.255.255.0"),
+                    _mk_iface("pdp_ip0", socket.AF_INET, "10.99.0.5", "255.255.255.0"),
+                ]
+            )
+            self.assertEqual(ns2.proxy_iface_kind, "wifi")
+            self.assertEqual(ns2.proxy_host, "192.168.1.10")
 
 
 class TestAsyncProxies(unittest.IsolatedAsyncioTestCase):
@@ -585,6 +651,153 @@ class TestAsyncProxies(unittest.IsolatedAsyncioTestCase):
         finally:
             fwd.close()
 
+    async def test_udp_sync_fast_path_and_cached_reply_header(self):
+        loop = asyncio.get_running_loop()
+        received = asyncio.Event()
+        got_payloads: list[bytes] = []
+
+        class EchoUdp(asyncio.DatagramProtocol):
+            def connection_made(self, transport):
+                self.transport = transport
+
+            def datagram_received(self, data, addr):
+                self.transport.sendto(b"PONG:" + data, addr)
+
+        class ClientUdp(asyncio.DatagramProtocol):
+            def datagram_received(self, data, addr):
+                got_payloads.append(data)
+                received.set()
+
+        echo_t, _ = await loop.create_datagram_endpoint(EchoUdp, local_addr=("127.0.0.1", 0))
+        client_t, _ = await loop.create_datagram_endpoint(ClientUdp, local_addr=("127.0.0.1", 0))
+        echo_port = echo_t.get_extra_info("sockname")[1]
+        srv = AsyncProxyServer(AsyncSocks5Handler, listen_hosts="127.0.0.1", listen_port=0)
+        fwd = UdpForwarder("test", srv, "127.0.0.1")
+        await fwd.start()
+        try:
+            fwd_port = fwd.client_conn.get_extra_info("sockname")[1]
+            pkt = (
+                struct.pack("!HBB4sH", 0, 0, Socks5AddressType.IPV4, socket.inet_aton("127.0.0.1"), echo_port)
+                + b"hello-udp"
+            )
+            client_t.sendto(pkt, ("127.0.0.1", fwd_port))
+            await asyncio.wait_for(received.wait(), timeout=2.0)
+            self.assertEqual(len(got_payloads), 1)
+            self.assertTrue(got_payloads[0].endswith(b"PONG:hello-udp"))
+            # Cached header stored alongside peer mapping
+            entry = fwd.connections.get((fwd.server_conn_ipv4, ("127.0.0.1", echo_port)))
+            self.assertIsNotNone(entry)
+            self.assertEqual(entry[1][:4], b"\x00\x00\x00\x01")
+        finally:
+            fwd.close()
+            echo_t.close()
+            client_t.close()
+
+    async def test_one_way_tcp_traffic_survives_past_idle_timeout(self):
+        # Upstream sends periodic chunks while client never sends anything after request
+        async def streamer(reader, writer):
+            try:
+                for i in range(5):
+                    writer.write(b"chunk")
+                    await writer.drain()
+                    await asyncio.sleep(0.1)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        stream_srv = await asyncio.start_server(streamer, "127.0.0.1", 0)
+        stream_port = stream_srv.sockets[0].getsockname()[1]
+        srv = AsyncProxyServer(
+            AsyncSocks5Handler,
+            listen_hosts="127.0.0.1",
+            listen_port=0,
+            idle_timeout=0.25,
+        )
+        raw = await srv.start()
+        port = raw.sockets[0].getsockname()[1]
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"\x05\x01\x00")
+            await w.drain()
+            await r.readexactly(2)
+            w.write(struct.pack("!BBBB4sH", 5, 1, 0, 1, socket.inet_aton("127.0.0.1"), stream_port))
+            await w.drain()
+            await r.readexactly(10)
+            data = await asyncio.wait_for(r.read(), timeout=3.0)
+            self.assertEqual(data, b"chunk" * 5)
+            w.close()
+            await w.wait_closed()
+        finally:
+            await srv.stop()
+            stream_srv.close()
+            await stream_srv.wait_closed()
+
+    async def test_stop_closes_upstream_connection(self):
+        upstream_closed = asyncio.Event()
+
+        async def hold_open(reader, writer):
+            try:
+                await reader.read()
+            finally:
+                upstream_closed.set()
+                writer.close()
+                await writer.wait_closed()
+
+        up_srv = await asyncio.start_server(hold_open, "127.0.0.1", 0)
+        up_port = up_srv.sockets[0].getsockname()[1]
+        srv = AsyncProxyServer(AsyncSocks5Handler, listen_hosts="127.0.0.1", listen_port=0, idle_timeout=60.0)
+        raw = await srv.start()
+        port = raw.sockets[0].getsockname()[1]
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"\x05\x01\x00")
+            await w.drain()
+            await r.readexactly(2)
+            w.write(struct.pack("!BBBB4sH", 5, 1, 0, 1, socket.inet_aton("127.0.0.1"), up_port))
+            await w.drain()
+            await r.readexactly(10)
+
+            await asyncio.wait_for(srv.stop(), timeout=2.0)
+            await asyncio.wait_for(upstream_closed.wait(), timeout=2.0)
+            w.close()
+            try:
+                await w.wait_closed()
+            except OSError:
+                pass
+        finally:
+            await srv.stop()
+            up_srv.close()
+            await up_srv.wait_closed()
+
+    async def test_dns_cache_and_inflight_deduplication(self):
+        # 1) CustomSourceAddressResolver enables dnspython LRUCache
+        custom = CustomSourceAddressResolver(["1.1.1.1"], "10.0.0.1", None)
+        self.assertIsNotNone(custom.resolver.cache)
+
+        # 2) Concurrent _resolve_domain calls share one in-flight lookup
+        srv = AsyncProxyServer(AsyncSocks5Handler, listen_hosts="127.0.0.1", listen_port=0)
+        calls = {"v4": 0}
+
+        class CountingResolver:
+            async def resolve_ipv4(self, domain):
+                calls["v4"] += 1
+                await asyncio.sleep(0.05)
+                return ["93.184.216.34"]
+
+            async def resolve_ipv6(self, domain):
+                await asyncio.sleep(0.05)
+                return []
+
+        srv.resolver = CountingResolver()
+        srv.connect_host_ipv4 = "10.0.0.1"
+        srv.connect_host_ipv6 = None
+        results = await asyncio.gather(
+            *[srv.resolve_address(Socks5AddressType.DOMAIN, ("example.com", 443)) for _ in range(6)]
+        )
+        self.assertEqual(calls["v4"], 1)
+        for res in results:
+            self.assertEqual(res.ipv4, ("93.184.216.34", 443))
+
 
 class TestWpadWebUIAndInstaller(unittest.TestCase):
     _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -774,8 +987,8 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
 
         def on_action(payload):
             seen_actions.append(payload)
-            if payload.get("action") == "add_home":
-                return {"ok": True, "url": ui.create_profile_url(), "opened": False}
+            if payload.get("action") == "open_shortcut":
+                return {"ok": True, "url": ashell.shortcut_url(), "opened": False}
             return {"ok": True}
 
         ui = webui.WebUI(
@@ -813,19 +1026,21 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
             self.assertEqual(ctx2.exception.code, 403)
             ctx2.exception.close()
 
-            # Profile download
-            res = webui.ask_running(port, key, "api/action", {"action": "add_home"})
+            # iOS Shortcut action
+            res = webui.ask_running(port, key, "api/action", {"action": "open_shortcut"})
             self.assertTrue(res["ok"])
-            with self._opener.open(res["url"], timeout=2) as resp:
-                self.assertEqual(resp.headers.get("Content-Type"), home.PROFILE_MIME)
-                prof = plistlib.loads(resp.read())
-                self.assertEqual(prof["PayloadType"], "Configuration")
+            self.assertEqual(res["url"], ashell.shortcut_url())
 
-            # Clash Mi SVG QR endpoints
-            for kind in ("page", "clash"):
-                with self._opener.open("http://127.0.0.1:%d/%s/api/qr?kind=%s" % (port, key, kind), timeout=2) as qr_resp:
+            # Clash Mi SVG QR endpoints (default is clash, explicit page & clash both work)
+            for query in ("", "?kind=page", "?kind=clash"):
+                with self._opener.open("http://127.0.0.1:%d/%s/api/qr%s" % (port, key, query), timeout=2) as qr_resp:
                     self.assertIn("image/svg+xml", qr_resp.headers.get("Content-Type", ""))
                     self.assertIn("<svg ", qr_resp.read().decode())
+
+            # Interruptible shutdown completes well under 0.25s (socketpair wakeup)
+            t0 = time.monotonic()
+            ui.stop()
+            self.assertLess(time.monotonic() - t0, 0.3)
         finally:
             ui.stop()
 
@@ -1250,6 +1465,62 @@ class TestHotspotAutoStop(unittest.IsolatedAsyncioTestCase):
                 os.environ["IOS_SOCKS_HOME"] = old_home
             state.remove_tree(tmp)
 
+    async def test_paused_hotspot_skips_external_ipv6_probe(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_v6pause_")
+        old_home = os.environ.get("IOS_SOCKS_HOME")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+        wifi_with_v6 = [
+            _mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0"),
+            _mk_iface("en0", socket.AF_INET, "192.168.1.20", "255.255.255.0"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.99.0.5", "255.255.255.0"),
+            _mk_iface("pdp_ip0", socket.AF_INET6, "2001:4860:4860::1234"),
+        ]
+        sp, hp, wp = self._free_ports(3)
+        cfg = state.normalize_settings(
+            {
+                "listen_host": "127.0.0.1",
+                "socks_port": sp,
+                "http_port": hp,
+                "wpad_port": wp,
+                "keepalive": False,
+                "auto_stop_without_hotspot": True,
+            }
+        )
+        v6_calls = {"count": 0}
+
+        async def fake_v6_probe(addr, timeout=2.0):
+            v6_calls["count"] += 1
+            return False, "unreachable"
+
+        try:
+            with (
+                mock.patch.object(netinfo, "read_interfaces", return_value=list(wifi_with_v6)),
+                mock.patch.object(netinfo, "probe_ipv6_connectivity", side_effect=fake_v6_probe),
+            ):
+                app = socks5.ProxyApp(
+                    cfg,
+                    use_ui=False,
+                    foreground_probe=lambda: True,
+                    hotspot_loss_grace=0.5,
+                    watchdog_interval=0.05,
+                )
+                app.stats.render_forever = lambda stop_event=None: stop_event.wait()
+                run_task = asyncio.create_task(app.run())
+                try:
+                    await self._wait_until(lambda: app.webui.answers(0.2))
+                    await asyncio.sleep(0.2)
+                    self.assertTrue(app.api_state()["proxy"]["paused"])
+                    self.assertEqual(v6_calls["count"], 0)
+                finally:
+                    app.request_stop()
+                    await asyncio.wait_for(run_task, timeout=4.0)
+        finally:
+            if old_home is None:
+                os.environ.pop("IOS_SOCKS_HOME", None)
+            else:
+                os.environ["IOS_SOCKS_HOME"] = old_home
+            state.remove_tree(tmp)
+
 
 class TestWebUIRecovery(unittest.TestCase):
     _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -1537,6 +1808,87 @@ class TestWebUIRecovery(unittest.TestCase):
             else:
                 os.environ["IOS_SOCKS_HOME"] = old_home
             state.remove_tree(tmp)
+
+    def test_pending_check_in_background_respects_fg_poll_interval(self):
+        port = webui.pick_port()
+        key = os.urandom(16).hex()
+        fg_calls = {"count": 0}
+        real_time = time.time
+        wall_offset = {"sec": 0.0}
+
+        def count_fg():
+            fg_calls["count"] += 1
+            return False
+
+        ui = webui.WebUI(
+            port,
+            key,
+            lambda: {"ok": True},
+            lambda p: {"ok": True},
+            on_reopen=lambda: None,
+            foreground_probe=count_fg,
+            watch_tick=0.02,
+            suspend_gap=1.0,
+            probe_interval=5.0,
+            fg_poll_interval=0.2,
+            page_wait=0.15,
+        )
+        with mock.patch.object(webui.time, "time", side_effect=lambda: real_time() + wall_offset["sec"]):
+            ui.start()
+            try:
+                ui.mark_ui_opened()
+                time.sleep(0.06)
+                wall_offset["sec"] = 20.0  # trigger suspension -> pending_check=True while backgrounded
+                time.sleep(0.06)
+                before = fg_calls["count"]
+                time.sleep(0.32)
+                delta = fg_calls["count"] - before
+                # At fg_poll_interval=0.2s over 0.32s: ~1-3 polls, NOT ~16 (watch_tick=0.02s)
+                self.assertLessEqual(delta, 4)
+            finally:
+                ui.stop()
+
+    def test_submenu_visibility_poll_before_fg_detect_does_not_false_reopen(self):
+        port = webui.pick_port()
+        key = os.urandom(16).hex()
+        fg = {"value": True}
+        reopens: list[float] = []
+
+        ui = webui.WebUI(
+            port,
+            key,
+            lambda: {"ok": True},
+            lambda p: {"ok": True},
+            on_reopen=lambda: reopens.append(time.monotonic()),
+            foreground_probe=lambda: fg["value"],
+            watch_tick=0.02,
+            suspend_gap=10.0,
+            probe_interval=5.0,
+            fg_poll_interval=0.18,
+            page_wait=0.15,
+            cui_idle=0.4,
+        )
+        ui.start()
+        try:
+            ui.mark_ui_opened()
+            time.sleep(0.05)
+            # Go to background and let watchdog observe background state
+            fg["value"] = False
+            time.sleep(0.24)
+            # App returns to foreground and JS visibilitychange immediately sends a visible poll
+            # BEFORE watchdog's next fg_poll_interval tick
+            fg["value"] = True
+            req = urllib.request.Request(
+                "http://127.0.0.1:%d/%s/api/state" % (port, key),
+                headers={"Host": "127.0.0.1:%d" % port},
+            )
+            with self._opener.open(req, timeout=2) as resp:
+                self.assertEqual(resp.status, 200)
+            # Wait past fg_poll_interval + page_wait with no further polls (simulating 3s submenu poll)
+            time.sleep(0.45)
+            self.assertEqual(len(reopens), 0)
+        finally:
+            ui.stop()
 
 
 if __name__ == "__main__":
