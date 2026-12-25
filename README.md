@@ -27,14 +27,13 @@ curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/soc
 
 ## Tethering Client
 
-### 1. Install [Clash Mi](https://github.com/KaringX/clashmi/releases) or [sing-box](https://sing-box.sagernet.org/clients/)
+### 1. Install [Clash Mi](https://github.com/KaringX/clashmi/releases) (GitHub Releases)
 
-### 2. Click a button below to add the profile
+### 2. Click this button and add the profile to Clash Mi
 
-[![Clash Mi](https://img.shields.io/badge/Clash_Mi-15337F?style=for-the-badge)](https://kingfisher5656.github.io/iOS-SOCKS-Server/clash.html?branch=socks5-gui-dev)
-[![sing-box](https://img.shields.io/badge/sing--box-15337F?style=for-the-badge)](https://kingfisher5656.github.io/iOS-SOCKS-Server/singbox.html?branch=socks5-gui-dev)
+[![Import Clash Mi Profile (Dev)](https://img.shields.io/badge/Import_Clash_Mi_Profile_Dev-15337F?style=for-the-badge)](https://kingfisher5656.github.io/iOS-SOCKS-Server/clash.html?branch=socks5-gui-dev)
 
-### 3. Turn on the VPN
+### 3. Turn on Clash Mi VPN
 
 ---
 
@@ -126,13 +125,6 @@ curl -fsSL https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/soc
 - <small>**1-Click Setup Page (live from iPhone):** Connect to Personal Hotspot or shared Wi-Fi with `socks5` running, open `http://172.20.10.1:8088/clash` (or scan the **1-Click Page (Camera)** QR in the iPhone dashboard), and click **Add to Clash Mi (1-Click)**.</small>
 - <small>**Scan inside Clash Mi:** Switch the dashboard QR to **Scan in Clash Mi**, then in Clash Mi tap **`+`** › **Scan QR Code** (imports `http://172.20.10.1:8088/clash.yaml` directly).</small>
 - <small>**Activating:** Tap the save checkmark (**✓**), select **iPhone-SOCKS5**, and press **Connect**. On Windows, run Clash Mi as Administrator for full-device TUN mode (System Proxy mode works without elevation).</small>
-
-###### sing-box (1.12+, with `interrupt_exist_connections`)
-
-<small>[sing-box](https://sing-box.sagernet.org/clients/) (sing-box MT on iOS/macOS, SFA on Android, and desktop clients) mirrors the Clash Mi profile's routing, FakeIP DNS, Tailscale MagicDNS/subnet support, and automatic proxy/direct switching, and sets `interrupt_exist_connections: true` so existing long-lived connections are closed on switch for apps to reconnect over the newly active path. Because sing-box uses latency-based `urltest` (no priority-ordered `fallback` outbound), it switches automatically whenever the active path loses internet; if both paths work and `Auto` is on `direct`, you can manually pick `iPhone-SOCKS5` in the `Proxy` selector (which also interrupts existing connections). It intentionally omits the `10.7.0.1` loopback route (dropped by sing-box MT on iOS — use Clash Mi if you need loopback for sideloading).</small>
-
-- <small>**HTTPS Fallback (Quick Install button):** Imports the default `172.20.10.1:9876` Personal Hotspot profile over HTTPS from the [sing-box 1-Click Import Page](https://kingfisher5656.github.io/iOS-SOCKS-Server/singbox.html?branch=socks5-gui-dev) without needing to join Hotspot first.</small>
-- <small>**Live iPhone Endpoint:** Connect to Personal Hotspot or shared Wi-Fi with `socks5` running and open `http://172.20.10.1:8088/singbox` (or import `http://172.20.10.1:8088/singbox.json` directly).</small>
 
 ###### Native System Proxy / PAC (No Client App Needed)
 

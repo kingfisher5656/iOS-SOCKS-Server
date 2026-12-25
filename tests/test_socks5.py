@@ -23,7 +23,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import socks5
-from lib import BRANCH, VERSION, ashell, awake, clashmi, home, ifaddrs, netinfo, qr, singbox, state, status, updater, validate, webui
+from lib import BRANCH, VERSION, ashell, awake, clashmi, home, ifaddrs, netinfo, qr, state, status, updater, validate, webui
 from lib.http_proxy_server import AsyncHTTPProxyHandler
 from lib.proxy_server import AsyncProxyServer, CustomSourceAddressResolver, SplitAddressResolver
 from lib.socks5_server import AsyncSocks5Handler, SOCKS_VERSION, Socks5AddressType, UdpForwarder
@@ -653,28 +653,6 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
             self.assertIn('href="%s"' % expected_link.replace("&", "&amp;"), page_body)
             self.assertIn("Add to Clash Mi (1-Click)", page_body)
 
-            # sing-box profile JSON and 1-click setup page
-            req_sb_json = urllib.request.Request(
-                "http://127.0.0.1:%d/singbox.json" % port,
-                headers={"Host": "172.20.10.1:%d" % port},
-            )
-            with self._opener.open(req_sb_json, timeout=2) as resp_sb_json:
-                self.assertIn("application/json", resp_sb_json.headers.get("Content-Type", ""))
-                sb_cfg = json.loads(resp_sb_json.read().decode())
-            self.assertEqual(sb_cfg["outbounds"][2]["server"], "172.20.10.1")
-            self.assertEqual(sb_cfg["outbounds"][2]["server_port"], 9876)
-
-            req_sb_page = urllib.request.Request(
-                "http://127.0.0.1:%d/singbox" % port,
-                headers={"Host": "172.20.10.1:%d" % port},
-            )
-            with self._opener.open(req_sb_page, timeout=2) as resp_sb_page:
-                self.assertIn("text/html", resp_sb_page.headers.get("Content-Type", ""))
-                sb_page_body = resp_sb_page.read().decode()
-            expected_sb_link = singbox.install_uri("172.20.10.1", port)
-            self.assertIn('href="%s"' % expected_sb_link.replace("&", "&amp;"), sb_page_body)
-            self.assertIn("Add to sing-box (1-Click)", sb_page_body)
-
             # Root "/" serves HTML to browsers and PAC to non-HTML clients
             req5 = urllib.request.Request(
                 "http://127.0.0.1:%d/" % port,
@@ -788,100 +766,6 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
             else pages_base + "/clash.html?branch=" + BRANCH
         )
         self.assertIn(expected_page_url, readme)
-
-    def test_singbox_uris_config_and_github_pages_in_sync(self):
-        self.assertEqual(singbox.profile_url("172.20.10.1", 8088), "http://172.20.10.1:8088/singbox.json")
-        self.assertEqual(singbox.setup_url("fd7a:115c:a1e0::1", 8088), "http://[fd7a:115c:a1e0::1]:8088/singbox")
-        deep = singbox.install_uri("172.20.10.1", 8088)
-        self.assertEqual(
-            deep,
-            "sing-box://import-remote-profile?url=http%3A%2F%2F172.20.10.1%3A8088%2Fsingbox.json#iPhone-SOCKS5",
-        )
-
-        # IPv6 + Tailscale routes + sanitization
-        cfg6 = singbox.render_config(
-            "[fd7a:115c:a1e0::1]",
-            9876,
-            tailnet_dns_suffixes=["ts.net", "bad,suffix\ninjected"],
-            tailnet_routes=["10.0.0.0/8"],
-        )
-        outbounds = {o["tag"]: o for o in cfg6["outbounds"]}
-        self.assertEqual(outbounds["iPhone-SOCKS5"]["server"], "fd7a:115c:a1e0::1")
-        self.assertEqual(outbounds["iPhone-SOCKS5"]["server_port"], 9876)
-        self.assertTrue(outbounds["Proxy"]["interrupt_exist_connections"])
-        self.assertTrue(outbounds["Auto"]["interrupt_exist_connections"])
-        self.assertEqual(outbounds["Auto"]["type"], "urltest")
-        self.assertEqual(outbounds["Auto"]["outbounds"], ["iPhone-SOCKS5", "direct"])
-        self.assertEqual(outbounds["Auto"]["url"], "https://cp.cloudflare.com/generate_204")
-        self.assertEqual(outbounds["Auto"]["interval"], "20s")
-
-        # No 10.7.0.1 loopback (dropped by sing-box MT on iOS)
-        rendered6 = json.dumps(cfg6)
-        self.assertNotIn("10.7.0.1", rendered6)
-        self.assertNotIn("injected", rendered6)
-
-        # Modern 1.12+ DNS (no empty detour to direct, no deprecated top-level fakeip)
-        dns_servers = {s["tag"]: s for s in cfg6["dns"]["servers"]}
-        self.assertNotIn("detour", dns_servers["dns-local"])
-        self.assertEqual(dns_servers["dns-remote"]["detour"], "Proxy")
-        self.assertEqual(dns_servers["dns-fakeip"]["type"], "fakeip")
-        self.assertNotIn("fakeip", cfg6["dns"])
-        # localhost and .lan/.local must be separate DNS rules (not AND-ed in one rule)
-        for rule in cfg6["dns"]["rules"]:
-            self.assertFalse("domain" in rule and "domain_suffix" in rule)
-
-        # TUN omits deprecated stack / interface_name
-        tun = cfg6["inbounds"][0]
-        self.assertEqual(tun["type"], "tun")
-        self.assertNotIn("stack", tun)
-        self.assertNotIn("interface_name", tun)
-        self.assertTrue(tun["auto_route"])
-
-        # Tailscale subnet route must precede private LAN direct rule
-        rules = cfg6["route"]["rules"]
-        ts_idx = next(i for i, r in enumerate(rules) if r.get("ip_cidr") == ["10.0.0.0/8"])
-        lan_idx = next(i for i, r in enumerate(rules) if "192.168.0.0/16" in r.get("ip_cidr", []))
-        self.assertLess(ts_idx, lan_idx)
-        self.assertEqual(rules[ts_idx]["outbound"], "Proxy")
-        self.assertEqual(rules[lan_idx]["outbound"], "direct")
-        # Private LAN rule must not hijack Tailscale CGNAT / ULA
-        self.assertNotIn("100.64.0.0/10", rules[lan_idx]["ip_cidr"])
-
-        # Domain host bypass adds DNS-local + route-direct rules
-        cfg_dom = singbox.render_config("my-phone.local", 9876)
-        self.assertTrue(
-            any(r.get("domain") == ["my-phone.local"] and r.get("server") == "dns-local" for r in cfg_dom["dns"]["rules"])
-        )
-        self.assertTrue(
-            any(r.get("domain") == ["my-phone.local"] and r.get("outbound") == "direct" for r in cfg_dom["route"]["rules"])
-        )
-
-        # Static docs/singbox.json, docs/singbox.html, and README.md in sync
-        docs_dir = os.path.join(ROOT, "docs")
-        with open(os.path.join(docs_dir, "singbox.json"), "r", encoding="utf-8") as f:
-            static_json = f.read()
-        self.assertEqual(static_json, singbox.render_json("172.20.10.1", 9876))
-
-        pages_base = "https://kingfisher5656.github.io/iOS-SOCKS-Server"
-        expected_json_url = pages_base + "/singbox.json"
-        expected_deep = singbox.install_uri_for_url(expected_json_url)
-        with open(os.path.join(docs_dir, "singbox.html"), "r", encoding="utf-8") as f:
-            sb_html = f.read()
-        self.assertIn('href="%s"' % expected_deep, sb_html)
-        self.assertIn(expected_json_url, sb_html)
-        self.assertIn('href="./singbox.json"', sb_html)
-        self.assertIn("'socks5-gui-dev': 'iPhone-SOCKS5-dev'", sb_html)
-
-        with open(os.path.join(ROOT, "README.md"), "r", encoding="utf-8") as f:
-            readme = f.read()
-        expected_sb_page_url = (
-            pages_base + "/singbox.html"
-            if BRANCH == "socks5-gui"
-            else pages_base + "/singbox.html?branch=" + BRANCH
-        )
-        self.assertIn(expected_sb_page_url, readme)
-        self.assertIn("[![Clash Mi]", readme)
-        self.assertIn("[![sing-box]", readme)
 
     def test_webui_security_and_actions(self):
         port = webui.pick_port()

@@ -21,7 +21,6 @@ REQUIRED_FILES = (
     os.path.join("lib", "netinfo.py"),
     os.path.join("lib", "proxy_server.py"),
     os.path.join("lib", "qr.py"),
-    os.path.join("lib", "singbox.py"),
     os.path.join("lib", "socks5_server.py"),
     os.path.join("lib", "state.py"),
     os.path.join("lib", "status.py"),
