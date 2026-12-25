@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Sequence
 
-from lib import VERSION, ashell, awake, clashmi, netinfo, state, updater, webui
+from lib import VERSION, ashell, awake, clashmi, netinfo, singbox, state, updater, webui
 from lib.http_proxy_server import AsyncHTTPProxyHandler
 from lib.proxy_server import AsyncProxyServer
 from lib.socks5_server import AsyncSocks5Handler
@@ -267,6 +267,28 @@ class WpadServer:
                 phost = req_ip or params["proxy_host"]
                 path_only = self.path.split("?", 1)[0].lower()
                 accept = (self.headers.get("Accept") or "").lower()
+
+                if path_only in ("/singbox.json", "/sing-box.json"):
+                    text = singbox.render_json(
+                        phost,
+                        params["socks_port"],
+                        tailnet_dns_suffixes=params["tailnet_dns_suffixes"],
+                        tailnet_routes=params["tailnet_routes"],
+                    )
+                    return (
+                        text.encode("utf-8"),
+                        "application/json; charset=utf-8",
+                        singbox.response_headers(),
+                    )
+
+                if path_only in ("/singbox", "/sing-box"):
+                    page = singbox.render_setup_page(
+                        phost,
+                        params["socks_port"],
+                        params["http_port"],
+                        wpad.port,
+                    )
+                    return page.encode("utf-8"), "text/html; charset=utf-8", []
 
                 if path_only in ("/clash.yaml", "/clash.yml", "/clashmi.yaml"):
                     text = clashmi.render_yaml(
