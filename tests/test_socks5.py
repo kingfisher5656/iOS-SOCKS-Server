@@ -23,7 +23,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import socks5
-from lib import VERSION, ashell, awake, clashmi, home, ifaddrs, netinfo, qr, state, status, updater, validate, webui
+from lib import BRANCH, VERSION, ashell, awake, clashmi, home, ifaddrs, netinfo, qr, state, status, updater, validate, webui
 from lib.http_proxy_server import AsyncHTTPProxyHandler
 from lib.proxy_server import AsyncProxyServer, CustomSourceAddressResolver, SplitAddressResolver
 from lib.socks5_server import AsyncSocks5Handler, SOCKS_VERSION, Socks5AddressType, UdpForwarder
@@ -747,10 +747,21 @@ class TestWpadWebUIAndInstaller(unittest.TestCase):
         self.assertIn('href="%s"' % expected_deep.replace("&", "&amp;"), page_html)
         self.assertIn(expected_yaml_url, page_html)
         self.assertIn('href="./clash.yaml"', page_html)
+        self.assertIn("new URLSearchParams(location.search).get('branch')", page_html)
+        self.assertIn(
+            "https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/refs/heads/",
+            page_html,
+        )
+        self.assertIn("'socks5-gui-dev': 'iPhone-SOCKS5-dev'", page_html)
 
         with open(os.path.join(ROOT, "README.md"), "r", encoding="utf-8") as f:
             readme = f.read()
-        self.assertIn(pages_base + "/clash.html", readme)
+        expected_page_url = (
+            pages_base + "/clash.html"
+            if BRANCH == "socks5-gui"
+            else pages_base + "/clash.html?branch=" + BRANCH
+        )
+        self.assertIn(expected_page_url, readme)
 
     def test_webui_security_and_actions(self):
         port = webui.pick_port()

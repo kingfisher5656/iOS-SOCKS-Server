@@ -243,13 +243,13 @@ a.inline-link { color: var(--acc); text-decoration: underline; text-underline-of
 </head>
 <body>
 <main>
-  <h1>iOS SOCKS5 Tether</h1>
+  <h1 id="page-title">iOS SOCKS5 Tether</h1>
   <p class="lead">Fallback one-click profile import for <strong>Clash Mi</strong> on iOS, Android, macOS, Windows, and Linux — works even before joining Personal Hotspot or when <code>172.20.10.1:8088</code> is unreachable.</p>
 
   <section class="card hero" aria-label="Import actions">
     <a class="cta" id="cta-install" href="clashmi://install-config?url=https%3A%2F%2Fkingfisher5656.github.io%2FiOS-SOCKS-Server%2Fclash.yaml&amp;name=iPhone-SOCKS5&amp;overwrite=false">Add to Clash Mi (1-Click)</a>
     <div class="sub-actions">
-      <a class="sub-btn" href="./clash.yaml" download="iPhone-SOCKS5.yaml">Download .yaml</a>
+      <a class="sub-btn" id="dl-yaml" href="./clash.yaml" download="iPhone-SOCKS5.yaml">Download .yaml</a>
       <span class="copy copy-block">
         <button type="button" class="sub-btn copy-button" command="--copy" commandfor="clash-yaml">Copy Profile URL</button>
         <span class="tip" role="status"></span>
@@ -288,21 +288,48 @@ a.inline-link { color: var(--acc); text-decoration: underline; text-underline-of
     </div>
   </section>
 
-  <p class="note">After clicking <strong>Add to Clash Mi</strong>, tap the save checkmark (<strong>&#10003;</strong>), select <strong>iPhone-SOCKS5</strong>, and press <strong>Connect</strong>. Routes through your iPhone whenever the proxy is reachable, falls back to direct internet when it is not, and includes built-in <code>10.7.0.1</code> loopback for iOS sideloading (BariStore / SideStore / StikDebug).</p>
+  <p class="note">After clicking <strong>Add to Clash Mi</strong>, tap the save checkmark (<strong>&#10003;</strong>), select <strong id="profile-name">iPhone-SOCKS5</strong>, and press <strong>Connect</strong>. Routes through your iPhone whenever the proxy is reachable, falls back to direct internet when it is not, and includes built-in <code>10.7.0.1</code> loopback for iOS sideloading (BariStore / SideStore / StikDebug).</p>
   <p class="note">This fallback profile targets the default Personal Hotspot address (<code>172.20.10.1:9876</code>). For shared Wi-Fi, custom ports, or custom Tailscale subnet routes, use the live setup page served by your iPhone (<code>http://&lt;phone-ip&gt;:8088/clash</code>) or edit the downloaded YAML.</p>
   <p class="note">On Windows, run Clash Mi as Administrator to enable TUN mode (System Proxy mode works without elevation). Need Clash Mi? Get it from <a class="inline-link" href="https://github.com/KaringX/clashmi">KaringX/clashmi</a> · <a class="inline-link" href="https://github.com/kingfisher5656/iOS-SOCKS-Server">iOS-SOCKS-Server on GitHub</a>.</p>
 </main>
 <script>
+const ALLOWED_BRANCHES = Object.assign(Object.create(null), {
+  'socks5-gui-dev': 'iPhone-SOCKS5-dev',
+});
+const RAW_HEADS_BASE = 'https://raw.githubusercontent.com/kingfisher5656/iOS-SOCKS-Server/refs/heads/';
+
 if (location.protocol === 'https:' || location.protocol === 'http:') {
-  const liveYaml = new URL('clash.yaml', location.href).href;
+  const requested = (new URLSearchParams(location.search).get('branch') || '').trim();
+  const customBranch = Object.prototype.hasOwnProperty.call(ALLOWED_BRANCHES, requested)
+    ? requested
+    : null;
+  const liveYaml = customBranch
+    ? RAW_HEADS_BASE + customBranch + '/docs/clash.yaml'
+    : new URL('clash.yaml', location.href).href;
+  const profileName = customBranch ? ALLOWED_BRANCHES[customBranch] : 'iPhone-SOCKS5';
   const yamlEl = document.getElementById('clash-yaml');
   const ctaEl = document.getElementById('cta-install');
+  const dlEl = document.getElementById('dl-yaml');
+  const titleEl = document.getElementById('page-title');
+  const nameEl = document.getElementById('profile-name');
   if (yamlEl) yamlEl.textContent = liveYaml;
   if (ctaEl) {
     ctaEl.href =
       'clashmi://install-config?url=' +
       encodeURIComponent(liveYaml) +
-      '&name=iPhone-SOCKS5&overwrite=false';
+      '&name=' +
+      encodeURIComponent(profileName) +
+      '&overwrite=false';
+  }
+  if (dlEl && customBranch) {
+    dlEl.href = liveYaml;
+    dlEl.setAttribute('download', profileName + '.yaml');
+  }
+  if (titleEl && customBranch) {
+    titleEl.textContent = 'iOS SOCKS5 Tether (' + customBranch + ')';
+  }
+  if (nameEl) {
+    nameEl.textContent = profileName;
   }
 }
 
