@@ -87,6 +87,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
 <title>SOCKS5 Proxy</title>
 <style>
 :root {
@@ -109,7 +110,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   }
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html { -webkit-text-size-adjust: 100%; touch-action: manipulation; }
+html { background: var(--bg); -webkit-text-size-adjust: 100%; touch-action: manipulation; }
 body {
   margin: 0; background: var(--bg); color: var(--text);
   font: 15px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
@@ -663,10 +664,14 @@ function render(s) {
   }
 }
 
+let polling = false;
+
 async function poll() {
-  if (stopped) return;
+  if (stopped || polling) return;
+  polling = true;
   try {
-    const r = await fetch('api/state', {cache: 'no-store'});
+    const url = document.hidden ? 'api/state?hidden=1' : 'api/state';
+    const r = await fetch(url, {cache: 'no-store'});
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
     failCount = 0;
@@ -677,8 +682,26 @@ async function poll() {
     if (failCount >= 2 && !stopped) {
       document.getElementById('reconn').classList.add('show');
     }
+  } finally {
+    polling = false;
   }
 }
+
+function sendHiddenBeacon(left) {
+  if (stopped) return;
+  try {
+    navigator.sendBeacon(left ? 'api/hidden?left=1' : 'api/hidden');
+  } catch (e) {}
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    sendHiddenBeacon(false);
+    return;
+  }
+  poll();
+});
+window.addEventListener('pagehide', () => { sendHiddenBeacon(true); });
 
 poll();
 setInterval(poll, 1000);
@@ -700,7 +723,7 @@ class _DashboardServer(ThreadingHTTPServer):
 
 
 class WebUI:
-    """Loopback dashboard & control server with socket-recovery support."""
+    """Loopback dashboard & control server with fast suspension recovery and blank-page reload."""
 
     def __init__(
         self,
@@ -708,15 +731,71 @@ class WebUI:
         key: str,
         get_state: Callable[[], dict[str, Any]],
         on_action: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        on_reopen: Callable[[], Any] | None = None,
+        on_wake: Callable[[], Any] | None = None,
+        foreground_probe: Callable[[], bool | None] | None = None,
+        watch_tick: float = 0.25,
+        suspend_gap: float = 2.0,
+        probe_interval: float = 3.0,
+        fg_poll_interval: float = 1.0,
+        page_wait: float = 1.8,
+        cui_idle: float = 3.0,
     ) -> None:
         self.port = port
         self.key = key
         self.get_state = get_state
         self.on_action = on_action
+        self._on_reopen = on_reopen
+        self._on_wake = on_wake
+        self._foreground_probe = foreground_probe
+        self.watch_tick = max(0.02, float(watch_tick))
+        self.suspend_gap = max(0.1, float(suspend_gap))
+        self.probe_interval = max(0.05, float(probe_interval))
+        self.fg_poll_interval = max(self.watch_tick, float(fg_poll_interval))
+        self.page_wait = max(0.05, float(page_wait))
+        self.cui_idle = max(0.05, float(cui_idle))
+
         self._server: _DashboardServer | None = None
         self._thread: threading.Thread | None = None
+        self._watch_thread: threading.Thread | None = None
+        self._stopped = threading.Event()
+        self._guard = threading.Lock()
         self._lock = threading.Lock()
         self._profiles: dict[str, tuple[float, bytes]] = {}
+        self._shown_at: float = 0.0
+        self._hidden_since: float | None = None
+        self._ui_open: bool = False
+
+    def mark_ui_opened(self) -> None:
+        """Record that the dashboard was explicitly opened in a-Shell's browser."""
+        with self._lock:
+            self._ui_open = True
+            self._hidden_since = None
+
+    def mark_ui_closed(self) -> None:
+        """Record that the user returned to the terminal CUI."""
+        with self._lock:
+            self._ui_open = False
+            self._hidden_since = None
+
+    def is_ui_open(self) -> bool:
+        with self._lock:
+            return self._ui_open
+
+    def _record_shown(self, *, mark_open: bool) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._shown_at = now
+            self._hidden_since = None
+            if mark_open:
+                self._ui_open = True
+
+    def _record_hidden(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if self._hidden_since is None:
+                self._hidden_since = now
 
     def url(self) -> str:
         return "http://127.0.0.1:%d/%s/" % (self.port, self.key)
@@ -814,6 +893,7 @@ class WebUI:
                     return
                 route, query = routed
                 if route == "/":
+                    ui.mark_ui_opened()
                     self._send(200, DASHBOARD_HTML, "text/html; charset=utf-8")
                 elif route == "/api/ping":
                     self._send(
@@ -822,6 +902,12 @@ class WebUI:
                         "application/json",
                     )
                 elif route == "/api/state":
+                    qs = urllib.parse.parse_qs(query, keep_blank_values=True)
+                    if "passive" not in qs:
+                        if "hidden" in qs:
+                            ui._record_hidden()
+                        else:
+                            ui._record_shown(mark_open=True)
                     self._send(200, json.dumps(ui.get_state()), "application/json")
                 elif route == "/api/qr":
                     qs = urllib.parse.parse_qs(query)
@@ -845,6 +931,20 @@ class WebUI:
                 if routed is None:
                     return
                 route, _ = routed
+                if route == "/api/hidden":
+                    try:
+                        length = int(self.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        self._send(400)
+                        return
+                    if length < 0 or length > 1024:
+                        self._send(413)
+                        return
+                    if length:
+                        self.rfile.read(length)
+                    ui._record_hidden()
+                    self._send(204)
+                    return
                 if route != "/api/action":
                     self._send(404)
                     return
@@ -873,22 +973,23 @@ class WebUI:
 
         return Handler
 
-    def start(self) -> None:
-        with self._lock:
-            srv = _DashboardServer(("127.0.0.1", self.port), self._make_handler())
-            self._server = srv
-            self._thread = threading.Thread(
-                target=srv.serve_forever,
-                kwargs={"poll_interval": 0.5},
-                daemon=True,
-                name="webui",
-            )
-            self._thread.start()
+    def _start_server_locked(self) -> None:
+        srv = _DashboardServer(("127.0.0.1", self.port), self._make_handler())
 
-    def stop(self) -> None:
-        with self._lock:
-            srv = self._server
-            self._server = None
+        def _serve() -> None:
+            try:
+                srv.serve_forever(poll_interval=0.25)
+            except OSError as e:
+                logger.debug("webui serve loop exited: %s", e)
+
+        t = threading.Thread(target=_serve, daemon=True, name="webui")
+        self._server = srv
+        self._thread = t
+        t.start()
+
+    def _stop_server_locked(self) -> None:
+        srv = self._server
+        self._server = None
         if srv is not None:
             try:
                 srv.shutdown()
@@ -899,9 +1000,208 @@ class WebUI:
             except Exception:
                 pass
 
+    def start(self) -> None:
+        self._stopped.clear()
+        with self._guard:
+            self._stop_server_locked()
+            self._start_server_locked()
+            if self._watch_thread is None or not self._watch_thread.is_alive():
+                wt = threading.Thread(target=self._watch_loop, daemon=True, name="webui-watch")
+                self._watch_thread = wt
+                wt.start()
+
+    def stop(self) -> None:
+        self._stopped.set()
+        with self._guard:
+            self._stop_server_locked()
+            wt = self._watch_thread
+            self._watch_thread = None
+        if wt is not None and wt is not threading.current_thread():
+            wt.join(timeout=2.0)
+
     def restart(self) -> None:
-        self.stop()
-        self.start()
+        with self._guard:
+            if self._stopped.is_set():
+                return
+            self._stop_server_locked()
+            self._start_server_locked()
+
+    def _restart_with_retry(self, attempts: int = 12, delay: float = 0.25) -> bool:
+        for _ in range(attempts):
+            if self._stopped.is_set():
+                return False
+            try:
+                self.restart()
+                return True
+            except OSError as e:
+                logger.debug("webui restart retry: %s", e)
+                if self._stopped.wait(delay):
+                    return False
+        return False
+
+    def _check_foreground(self) -> bool:
+        if self._foreground_probe is None:
+            return True
+        try:
+            fg = self._foreground_probe()
+        except Exception:
+            return False
+        return True if fg is None else bool(fg)
+
+    def _notify_wake(self) -> None:
+        if self._on_wake is None or self._stopped.is_set():
+            return
+        try:
+            self._on_wake()
+        except Exception as e:
+            logger.debug("webui wake callback failed: %s", e)
+
+    def _watch_loop(self) -> None:
+        """Detect iOS suspension & foreground resumes fast, rebuild reclaimed sockets,
+        and reopen a-Shell's internalbrowser if WKWebView went blank white."""
+        last_wall = time.time()
+        last_probe = time.monotonic()
+        last_fg_poll = 0.0
+        misses = 0
+        prev_fg: bool | None = None
+        cur_fg = True
+        fg_since: float | None = None
+        pending_check = False
+        check_started: float | None = None
+
+        while not self._stopped.wait(self.watch_tick):
+            now_wall = time.time()
+            now_mono = time.monotonic()
+            suspended = (now_wall - last_wall) > self.suspend_gap
+            woke_now = False
+
+            if suspended:
+                logger.info(
+                    "WebUI detected suspension (%.1fs); verifying listener",
+                    now_wall - last_wall,
+                )
+                if not self.answers(timeout=0.5):
+                    self._restart_with_retry()
+                misses = 0
+                last_probe = time.monotonic()
+                fg_since = None
+                woke_now = True
+                if self.is_ui_open():
+                    pending_check = True
+                    check_started = None
+
+            # Poll iOS foreground state immediately on wake/pending check, otherwise every fg_poll_interval.
+            if self._foreground_probe is not None and (
+                suspended
+                or pending_check
+                or prev_fg is None
+                or (now_mono - last_fg_poll) >= self.fg_poll_interval
+            ):
+                cur_fg = self._check_foreground()
+                last_fg_poll = time.monotonic()
+                now_mono = last_fg_poll
+                if cur_fg:
+                    if prev_fg is False:
+                        if not self.answers(timeout=0.5):
+                            self._restart_with_retry()
+                        misses = 0
+                        last_probe = time.monotonic()
+                        fg_since = now_mono
+                        woke_now = True
+                        if self.is_ui_open():
+                            pending_check = True
+                            check_started = None
+                    elif fg_since is None:
+                        fg_since = now_mono
+                else:
+                    fg_since = None
+                    check_started = None
+                prev_fg = cur_fg
+            elif self._foreground_probe is None:
+                cur_fg = True
+                if fg_since is None:
+                    fg_since = now_mono
+
+            if woke_now:
+                self._notify_wake()
+
+            # Periodic loopback health probe (handles silent socket reclamation without a big wall jump).
+            now_mono = time.monotonic()
+            if not suspended and (now_mono - last_probe) >= self.probe_interval:
+                last_probe = now_mono
+                if self.answers(timeout=1.0):
+                    misses = 0
+                else:
+                    misses += 1
+                    if misses >= 2:
+                        logger.info("WebUI listener stopped answering (%d); restarting", misses)
+                        self._restart_with_retry()
+                        misses = 0
+                        if self.is_ui_open():
+                            pending_check = True
+                            check_started = None
+
+            # If user dismissed internalbrowser back to CUI while a-Shell stayed in foreground,
+            # stop expecting the dashboard to stay open across future app switches.
+            if cur_fg and not pending_check and fg_since is not None:
+                with self._lock:
+                    ui_open = self._ui_open
+                    hidden_since = self._hidden_since
+                if (
+                    ui_open
+                    and hidden_since is not None
+                    and hidden_since >= fg_since
+                    and (now_mono - hidden_since) >= self.cui_idle
+                ):
+                    with self._lock:
+                        if self._hidden_since is not None and self._hidden_since >= fg_since:
+                            self._ui_open = False
+                    logger.info("WebUI hidden in foreground; treating dashboard as closed")
+
+            # After waking from suspension or returning to foreground, if the dashboard
+            # does not send a visible request within page_wait, reopen it in internalbrowser.
+            if pending_check:
+                if not self.is_ui_open() or self._on_reopen is None:
+                    pending_check = False
+                    check_started = None
+                elif cur_fg:
+                    now_mono = time.monotonic()
+                    if check_started is None:
+                        check_started = now_mono
+                    with self._lock:
+                        shown_at = self._shown_at
+                    if shown_at >= check_started:
+                        pending_check = False
+                        check_started = None
+                    elif (now_mono - check_started) >= self.page_wait:
+                        wait_origin = check_started
+                        pending_check = False
+                        check_started = None
+                        if not self._stopped.is_set():
+                            if not self.answers(timeout=0.5):
+                                self._restart_with_retry()
+                            with self._lock:
+                                still_open = self._ui_open
+                                shown_now = self._shown_at
+                            if not self._stopped.is_set() and still_open and shown_now < wait_origin:
+                                cur_fg = self._check_foreground()
+                                prev_fg = cur_fg
+                                if not cur_fg:
+                                    fg_since = None
+                                    pending_check = True
+                                else:
+                                    logger.info("Dashboard silent after foreground resume; reopening Web UI")
+                                    try:
+                                        reopened = self._on_reopen()
+                                    except Exception as e:
+                                        logger.debug("WebUI reopen failed: %s", e)
+                                        reopened = False
+                                    if reopened is not False:
+                                        with self._lock:
+                                            self._hidden_since = None
+
+            # Update after checks so a slow probe/restart never looks like an iOS suspension.
+            last_wall = time.time()
 
     def answers(self, timeout: float = 1.5) -> bool:
         try:

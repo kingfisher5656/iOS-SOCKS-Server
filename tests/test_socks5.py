@@ -1251,5 +1251,293 @@ class TestHotspotAutoStop(unittest.IsolatedAsyncioTestCase):
             state.remove_tree(tmp)
 
 
+class TestWebUIRecovery(unittest.TestCase):
+    _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _wait_until(self, predicate, timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.02)
+        self.fail("Condition not met within %.1fs" % timeout)
+
+    def test_suspension_restarts_listener_and_reopens_blank_page_only_in_foreground(self):
+        port = webui.pick_port()
+        key = os.urandom(16).hex()
+        fg = {"value": False}
+        reopens: list[float] = []
+        wakes: list[float] = []
+        restarts = {"count": 0}
+        real_time = time.time
+        wall_offset = {"sec": 0.0}
+
+        ui = webui.WebUI(
+            port,
+            key,
+            lambda: {"ok": True},
+            lambda p: {"ok": True},
+            on_reopen=lambda: reopens.append(time.monotonic()),
+            on_wake=lambda: wakes.append(time.monotonic()),
+            foreground_probe=lambda: fg["value"],
+            watch_tick=0.03,
+            suspend_gap=1.0,
+            probe_interval=5.0,
+            fg_poll_interval=0.03,
+            page_wait=0.15,
+            cui_idle=0.2,
+        )
+        orig_restart = ui.restart
+        fail_answers = {"on": False}
+        orig_answers = ui.answers
+
+        def fake_answers(timeout=1.5):
+            if fail_answers["on"]:
+                return False
+            return orig_answers(timeout=timeout)
+
+        def tracked_restart():
+            orig_restart()
+            fail_answers["on"] = False
+            restarts["count"] += 1
+
+        ui.answers = fake_answers
+        ui.restart = tracked_restart
+
+        with mock.patch.object(webui.time, "time", side_effect=lambda: real_time() + wall_offset["sec"]):
+            ui.start()
+            try:
+                ui.mark_ui_opened()
+                time.sleep(0.08)
+                self.assertEqual(len(reopens), 0)
+
+                # Simulate iOS suspension waking briefly in the background with a dead listener
+                fail_answers["on"] = True
+                wall_offset["sec"] = 20.0
+                self._wait_until(lambda: restarts["count"] >= 1)
+                self.assertTrue(orig_answers(0.5))
+                self.assertGreaterEqual(len(wakes), 1)
+
+                # Must NOT reopen internalbrowser while still in background
+                time.sleep(0.25)
+                self.assertEqual(len(reopens), 0)
+
+                # Passive CLI state check (?passive=1) must NOT suppress blank-page recovery
+                req = urllib.request.Request(
+                    "http://127.0.0.1:%d/%s/api/state?passive=1" % (port, key),
+                    headers={"Host": "127.0.0.1:%d" % port},
+                )
+                with self._opener.open(req, timeout=2) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # Now Shortcut brings a-Shell to foreground -> even if GET / arrives without JS polling,
+                # recovery must STILL fire!
+                fg["value"] = True
+                req_root = urllib.request.Request(
+                    "http://127.0.0.1:%d/%s/" % (port, key),
+                    headers={"Host": "127.0.0.1:%d" % port},
+                )
+                with self._opener.open(req_root, timeout=2) as resp_root:
+                    self.assertEqual(resp_root.status, 200)
+                self._wait_until(lambda: len(reopens) == 1)
+            finally:
+                ui.stop()
+
+    def test_reopen_aborted_if_ui_closed_or_backgrounded_during_final_probe(self):
+        port = webui.pick_port()
+        key = os.urandom(16).hex()
+        fg = {"value": True}
+        reopens: list[float] = []
+        entered_probe = threading.Event()
+        release_probe = threading.Event()
+
+        ui = webui.WebUI(
+            port,
+            key,
+            lambda: {"ok": True},
+            lambda p: {"ok": True},
+            on_reopen=lambda: reopens.append(time.monotonic()),
+            foreground_probe=lambda: fg["value"],
+            watch_tick=0.03,
+            suspend_gap=10.0,
+            probe_interval=5.0,
+            fg_poll_interval=0.03,
+            page_wait=0.12,
+            cui_idle=0.5,
+        )
+        orig_answers = ui.answers
+        intercept = {"on": False}
+
+        def blocking_answers(timeout=1.5):
+            if intercept["on"]:
+                intercept["on"] = False
+                entered_probe.set()
+                release_probe.wait(timeout=2.0)
+            return orig_answers(timeout=timeout)
+
+        ui.answers = blocking_answers
+        ui.start()
+        try:
+            ui.mark_ui_opened()
+            time.sleep(0.06)
+
+            # Transition bg -> fg so final probe fires, then dismiss UI while probe is in flight
+            fg["value"] = False
+            time.sleep(0.08)
+            intercept["on"] = True
+            fg["value"] = True
+            self.assertTrue(entered_probe.wait(timeout=2.0))
+            ui.mark_ui_closed()
+            release_probe.set()
+            time.sleep(0.25)
+            self.assertEqual(len(reopens), 0)
+            self.assertFalse(ui.is_ui_open())
+        finally:
+            release_probe.set()
+            ui.stop()
+
+    def test_healthy_page_after_suspension_does_not_reopen(self):
+        port = webui.pick_port()
+        key = os.urandom(16).hex()
+        fg = {"value": True}
+        reopens: list[float] = []
+        real_time = time.time
+        wall_offset = {"sec": 0.0}
+
+        ui = webui.WebUI(
+            port,
+            key,
+            lambda: {"ok": True},
+            lambda p: {"ok": True},
+            on_reopen=lambda: reopens.append(time.monotonic()),
+            foreground_probe=lambda: fg["value"],
+            watch_tick=0.03,
+            suspend_gap=1.0,
+            probe_interval=5.0,
+            fg_poll_interval=0.03,
+            page_wait=0.25,
+            cui_idle=0.3,
+        )
+
+        with mock.patch.object(webui.time, "time", side_effect=lambda: real_time() + wall_offset["sec"]):
+            ui.start()
+            try:
+                ui.mark_ui_opened()
+                time.sleep(0.06)
+                wall_offset["sec"] = 15.0
+                time.sleep(0.08)
+
+                # Healthy page polls /api/state visibly right after wake
+                req = urllib.request.Request(
+                    "http://127.0.0.1:%d/%s/api/state" % (port, key),
+                    headers={"Host": "127.0.0.1:%d" % port},
+                )
+                with self._opener.open(req, timeout=2) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                time.sleep(0.35)
+                self.assertEqual(len(reopens), 0)
+            finally:
+                ui.stop()
+
+    def test_bg_to_fg_without_suspension_reopens_silent_page_unless_user_closed_to_cui(self):
+        port = webui.pick_port()
+        key = os.urandom(16).hex()
+        fg = {"value": True}
+        reopens: list[float] = []
+
+        ui = webui.WebUI(
+            port,
+            key,
+            lambda: {"ok": True},
+            lambda p: {"ok": True},
+            on_reopen=lambda: reopens.append(time.monotonic()),
+            foreground_probe=lambda: fg["value"],
+            watch_tick=0.03,
+            suspend_gap=10.0,
+            probe_interval=5.0,
+            fg_poll_interval=0.03,
+            page_wait=0.15,
+            cui_idle=0.18,
+        )
+        ui.start()
+        try:
+            ui.mark_ui_opened()
+            time.sleep(0.06)
+
+            # 1) App switches to background then returns (e.g. WebContent killed while keepalive ON)
+            fg["value"] = False
+            time.sleep(0.08)
+            fg["value"] = True
+            self._wait_until(lambda: len(reopens) == 1)
+
+            # 2) User dismisses internalbrowser to CUI in foreground -> page sends /api/hidden
+            #    and continues hidden polling (?hidden=1) while a-Shell stays in foreground
+            req_h = urllib.request.Request(
+                "http://127.0.0.1:%d/%s/api/hidden" % (port, key),
+                data=b"",
+                headers={"Host": "127.0.0.1:%d" % port},
+                method="POST",
+            )
+            with self._opener.open(req_h, timeout=2) as resp:
+                self.assertEqual(resp.status, 204)
+
+            # Hidden polls keep arriving without resetting hidden_since
+            for _ in range(3):
+                time.sleep(0.08)
+                req_s = urllib.request.Request(
+                    "http://127.0.0.1:%d/%s/api/state?hidden=1" % (port, key),
+                    headers={"Host": "127.0.0.1:%d" % port},
+                )
+                with self._opener.open(req_s, timeout=2) as resp2:
+                    self.assertEqual(resp2.status, 200)
+
+            self._wait_until(lambda: not ui.is_ui_open())
+
+            # Switching apps and returning does NOT pop internalbrowser back up
+            fg["value"] = False
+            time.sleep(0.08)
+            fg["value"] = True
+            time.sleep(0.25)
+            self.assertEqual(len(reopens), 1)
+
+            # Explicitly reopening UI re-arms recovery
+            ui.mark_ui_opened()
+            fg["value"] = False
+            time.sleep(0.08)
+            fg["value"] = True
+            self._wait_until(lambda: len(reopens) == 2)
+        finally:
+            ui.stop()
+
+    def test_check_existing_instance_retries_during_webui_recovery(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_retry_")
+        old_home = os.environ.get("IOS_SOCKS_HOME")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+        port = webui.pick_port()
+        key = os.urandom(16).hex()
+        ui = webui.WebUI(port, key, lambda: {"ok": True}, lambda p: {"ok": True})
+        try:
+            state.save_running(port, key)
+            # Start the WebUI listener 180ms later, simulating recovery after iOS suspension
+            starter = threading.Timer(0.18, ui.start)
+            starter.start()
+            try:
+                found = socks5._check_existing_instance(retry_window=1.2, retry_delay=0.05)
+                self.assertIsNotNone(found)
+                self.assertEqual(found[0], port)
+                self.assertEqual(found[1], key)
+            finally:
+                starter.cancel()
+                starter.join(timeout=1.0)
+                ui.stop()
+        finally:
+            if old_home is None:
+                os.environ.pop("IOS_SOCKS_HOME", None)
+            else:
+                os.environ["IOS_SOCKS_HOME"] = old_home
+            state.remove_tree(tmp)
+
+
 if __name__ == "__main__":
     unittest.main()

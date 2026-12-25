@@ -497,10 +497,19 @@ class ProxyApp:
         saved_run = state.load_running()
         ui_port = webui.pick_port(saved_run[0] if saved_run else None)
         ui_key = saved_run[1] if saved_run else os.urandom(16).hex()
-        self.webui = webui.WebUI(ui_port, ui_key, self.api_state, self.handle_action)
+        self.webui = webui.WebUI(
+            ui_port,
+            ui_key,
+            self.api_state,
+            self.handle_action,
+            on_reopen=self._reopen_ui if self.use_ui and ashell.is_ashell() else None,
+            on_wake=self._notify_watchdog,
+            foreground_probe=self._foreground_probe,
+        )
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
+        self._wake_event: asyncio.Event | None = None
 
     def _check_peer(self, peer_ip: str) -> bool:
         with self._lock:
@@ -704,6 +713,24 @@ class ProxyApp:
                 loop.call_soon_threadsafe(ev.set)
             except RuntimeError:
                 pass
+
+    def _notify_watchdog(self) -> None:
+        loop = self._loop
+        ev = self._wake_event
+        if loop is not None and ev is not None:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    def _reopen_ui(self) -> bool:
+        ev = self._stop_event
+        if ev is not None and ev.is_set():
+            return False
+        if ashell.show_page(self.webui.url()):
+            self.webui.mark_ui_opened()
+            return True
+        return False
 
     # Keys that can be mutated live from the dashboard without clobbering active CLI/bind overrides.
     _LIVE_MUTABLE_KEYS = {
@@ -973,15 +1000,42 @@ class ProxyApp:
         """Monitors network changes, hotspot auto-stop/resume, and recovers listeners after suspension."""
         last_wall = time.time()
         last_probe = time.monotonic()
-        misses = {"socks": 0, "http": 0, "wpad": 0, "ui": 0}
+        misses = {"socks": 0, "http": 0, "wpad": 0}
         suspend_threshold = max(4.0, self.watchdog_interval * 2.0)
+        wake_event = self._wake_event
 
         while not stop_event.is_set():
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=self.watchdog_interval)
-                return
-            except asyncio.TimeoutError:
-                pass
+            woke_early = False
+            if wake_event is not None:
+                stop_wait = asyncio.create_task(stop_event.wait())
+                wake_wait = asyncio.create_task(wake_event.wait())
+                try:
+                    _, pending = await asyncio.wait(
+                        (stop_wait, wake_wait),
+                        timeout=self.watchdog_interval,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for t in pending:
+                        t.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                except BaseException:
+                    for t in (stop_wait, wake_wait):
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(stop_wait, wake_wait, return_exceptions=True)
+                    raise
+                if stop_event.is_set():
+                    return
+                if wake_event.is_set():
+                    wake_event.clear()
+                    woke_early = True
+            else:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=self.watchdog_interval)
+                    return
+                except asyncio.TimeoutError:
+                    pass
 
             now_wall = time.time()
             wall_gap = now_wall - last_wall
@@ -1050,9 +1104,9 @@ class ProxyApp:
                     with self._lock:
                         self._waiting_for_foreground = False
 
-            # Probe listeners immediately after suspension, otherwise every 6 seconds
+            # Probe listeners immediately after suspension/wake, otherwise every 6 seconds
             now_mono = time.monotonic()
-            if not suspended and (now_mono - last_probe) < 6.0:
+            if not suspended and not woke_early and (now_mono - last_probe) < 6.0:
                 continue
             last_probe = now_mono
             threshold = 1 if suspended else 2
@@ -1111,18 +1165,6 @@ class ProxyApp:
                                 except OSError as e:
                                     logging.getLogger("socks5").error("Failed to recover WPAD listener: %s", e)
 
-            ui_ok = await asyncio.to_thread(self.webui.answers, 1.0)
-            if ui_ok:
-                misses["ui"] = 0
-            else:
-                misses["ui"] += 1
-                if misses["ui"] >= threshold:
-                    try:
-                        await asyncio.to_thread(self.webui.restart)
-                        misses["ui"] = 0
-                    except OSError:
-                        pass
-
     async def _stdin_command_loop(self, stop_event: asyncio.Event) -> None:
         """Interactive terminal commands while Web UI runs in a-Shell."""
         lines_q: queue.Queue[str | None] = queue.Queue()
@@ -1161,11 +1203,13 @@ class ProxyApp:
                 stop_event.set()
                 return
             if word == "ui":
-                if not ashell.show_page(self.webui.url()):
+                if not self._reopen_ui():
                     print("Dashboard URL:", self.webui.url(), flush=True)
             elif word == "status":
+                self.webui.mark_ui_closed()
                 print(self.render_banner(), flush=True)
             elif word == "copy":
+                self.webui.mark_ui_closed()
                 pac = self.urls()["pac"]
                 if ashell.copy(pac):
                     print("Copied PAC URL:", pac, flush=True)
@@ -1179,6 +1223,7 @@ class ProxyApp:
         self._pause_lock = asyncio.Lock()
         stop_event = asyncio.Event()
         self._stop_event = stop_event
+        self._wake_event = asyncio.Event()
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
@@ -1264,7 +1309,7 @@ class ProxyApp:
         watchdog_task = asyncio.create_task(self._watchdog_loop(stop_event))
         ui_opened = False
         if self.use_ui and ashell.is_ashell():
-            ui_opened = ashell.show_page(self.webui.url())
+            ui_opened = self._reopen_ui()
 
         try:
             if ui_opened:
@@ -1291,15 +1336,22 @@ class ProxyApp:
         return 0
 
 
-def _check_existing_instance() -> tuple[int, str, dict[str, Any]] | None:
+def _check_existing_instance(
+    *, retry_window: float = 2.0, retry_delay: float = 0.15
+) -> tuple[int, str, dict[str, Any]] | None:
     saved = state.load_running()
     if not saved:
         return None
     port, key = saved
-    ping = webui.ask_running(port, key, "api/ping", timeout=1.2)
-    if ping and ping.get("ok"):
-        return port, key, ping
-    return None
+    deadline = time.monotonic() + max(0.0, float(retry_window))
+    while True:
+        ping = webui.ask_running(port, key, "api/ping", timeout=0.6)
+        if ping and ping.get("ok"):
+            return port, key, ping
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(retry_delay, remaining))
 
 
 def _cmd_status() -> int:
@@ -1308,7 +1360,7 @@ def _cmd_status() -> int:
         print("SOCKS5 proxy is not running.")
         return 1
     port, key, _ = running
-    st = webui.ask_running(port, key, "api/state", timeout=2.0)
+    st = webui.ask_running(port, key, "api/state?passive=1", timeout=2.0)
     if not st:
         print("SOCKS5 proxy is running on control port %d." % port)
         return 0
