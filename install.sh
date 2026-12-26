@@ -89,6 +89,7 @@ fi
 if [ "$ok" = 1 ]; then
   if mv "$SRC" "$APP" && mv "$WORK/socks5" "$CMD.new" &&
      python3 "$CMD.new" --version && mv "$CMD.new" "$CMD"; then
+    python3 "$APP/lib/validate.py" --compile "$APP" 2>/dev/null || true
     rm -rf "$APP.old"
   else
     ok=0

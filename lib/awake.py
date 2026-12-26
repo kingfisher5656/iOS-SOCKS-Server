@@ -273,16 +273,22 @@ class KeepAlive:
         self._thread: threading.Thread | None = None
         self._enabled = False
         self._active = False
+        self._starting = False
         self._restarts = 0
         self._last_error: str | None = None
 
     def start(self, wait_timeout: float = 1.5) -> bool:
-        """Start keepalive thread. Returns True if silent audio activated."""
+        """Start keepalive thread. Returns True if silent audio activated.
+
+        Pass `wait_timeout=0` to launch audio activation asynchronously without
+        blocking startup on iOS AVAudioSession / AVAudioEngine IPC.
+        """
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return self._active
             self._enabled = True
             self._active = False
+            self._starting = True
             self._last_error = None
             stop_ev = threading.Event()
             ready_ev = threading.Event()
@@ -296,7 +302,8 @@ class KeepAlive:
             )
             self._thread = t
             t.start()
-        ready_ev.wait(timeout=wait_timeout)
+        if wait_timeout > 0:
+            ready_ev.wait(timeout=wait_timeout)
         with self._lock:
             return self._active
 
@@ -304,6 +311,7 @@ class KeepAlive:
         """Stop keepalive and restore audio session cleanly."""
         with self._lock:
             self._enabled = False
+            self._starting = False
             stop_ev = self._stop_event
             t = self._thread
         if stop_ev is not None:
@@ -312,6 +320,7 @@ class KeepAlive:
             t.join(timeout=timeout)
         with self._lock:
             self._active = False
+            self._starting = False
             if self._thread is t and (t is None or not t.is_alive()):
                 self._thread = None
 
@@ -320,6 +329,7 @@ class KeepAlive:
             return {
                 "enabled": self._enabled,
                 "active": self._active,
+                "starting": self._starting,
                 "restarts": self._restarts,
                 "error": self._last_error,
             }
@@ -331,10 +341,12 @@ class KeepAlive:
             silence = self._factory()
             with self._lock:
                 self._active = True
+                self._starting = False
                 self._last_error = None
         except UnavailableError as e:
             with self._lock:
                 self._active = False
+                self._starting = False
                 self._last_error = str(e)
             ready_ev.set()
             logger.info("Background keepalive unavailable: %s", e)
@@ -344,6 +356,7 @@ class KeepAlive:
             # report initial state promptly, then stay in the watchdog retry loop.
             with self._lock:
                 self._active = False
+                self._starting = False
                 self._last_error = str(e)
             backoff = min(self._poll * 2, 10.0)
             logger.info("Background keepalive initial start failed, will retry: %s", e)

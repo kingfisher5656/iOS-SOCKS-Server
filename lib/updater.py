@@ -187,5 +187,6 @@ def download_and_replace(
                 pass
         raise RuntimeError("Could not put new build in place: %s" % e) from e
 
+    validate.precompile(installed)
     state.remove_tree(old_dir)
     return got

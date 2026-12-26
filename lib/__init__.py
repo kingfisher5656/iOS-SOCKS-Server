@@ -1,5 +1,5 @@
 """iOS-SOCKS-Server package metadata."""
 
-VERSION = "2.0.4-dev.3"
+VERSION = "2.0.5-dev.1"
 REPOSITORY = "kingfisher5656/iOS-SOCKS-Server"
 BRANCH = "socks5-gui-dev"

@@ -29,6 +29,16 @@ REQUIRED_FILES = (
 )
 
 
+def _python_targets(root: str) -> list[str]:
+    targets = [os.path.join(root, "socks5.py")]
+    lib_dir = os.path.join(root, "lib")
+    for dirpath, _, filenames in os.walk(lib_dir):
+        for name in sorted(filenames):
+            if name.endswith(".py"):
+                targets.append(os.path.join(dirpath, name))
+    return targets
+
+
 def check(root: str) -> None:
     """Raise RuntimeError / SyntaxError if `root` is incomplete or invalid."""
     if not os.path.isdir(root):
@@ -41,23 +51,35 @@ def check(root: str) -> None:
         raise RuntimeError("missing bundled dns package")
 
     # Compile socks5.py and all lib/*.py in memory.
-    targets = [os.path.join(root, "socks5.py")]
-    lib_dir = os.path.join(root, "lib")
-    for dirpath, _, filenames in os.walk(lib_dir):
-        for name in sorted(filenames):
-            if name.endswith(".py"):
-                targets.append(os.path.join(dirpath, name))
-
-    for file_path in targets:
+    for file_path in _python_targets(root):
         with open(file_path, "rb") as f:
             source = f.read()
         compile(source, file_path, "exec", dont_inherit=True)
 
 
+def precompile(root: str) -> None:
+    """Best-effort `.pyc` precompilation so first launch after install/update is instant."""
+    import py_compile
+
+    for file_path in _python_targets(root):
+        try:
+            py_compile.compile(file_path, doraise=True)
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
-    root_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    compile_pyc = False
+    args = sys.argv[1:]
+    if args and args[0] == "--compile":
+        compile_pyc = True
+        args = args[1:]
+    root_dir = args[0] if args else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     try:
-        check(root_dir)
+        if compile_pyc:
+            precompile(root_dir)
+        else:
+            check(root_dir)
     except Exception as e:
         print("Validation failed: %s" % e, file=sys.stderr)
         sys.exit(1)

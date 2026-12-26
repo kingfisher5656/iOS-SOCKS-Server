@@ -97,7 +97,7 @@ def remove_tree(target: str) -> None:
         pass
 
 
-def write_private(target: str, data: str | bytes) -> None:
+def write_private(target: str, data: str | bytes, *, sync: bool = True) -> None:
     """Atomic write (0600) beside `target`, then replace."""
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
     tmp = "%s.%s.tmp" % (target, os.urandom(6).hex())
@@ -106,10 +106,11 @@ def write_private(target: str, data: str | bytes) -> None:
         with os.fdopen(fd, "wb") as f:
             f.write(data if isinstance(data, (bytes, bytearray)) else data.encode("utf-8"))
             f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
+            if sync:
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
         os.replace(tmp, target)
     except BaseException:
         try:
@@ -137,7 +138,7 @@ def _valid_str_list(value: Any) -> bool:
 
 def normalize_settings(saved: Any) -> dict[str, Any]:
     """Return a clean settings dict merged with DEFAULT_SETTINGS."""
-    out = json.loads(json.dumps(DEFAULT_SETTINGS))
+    out = {k: list(v) if isinstance(v, list) else v for k, v in DEFAULT_SETTINGS.items()}
     if not isinstance(saved, dict):
         return out
 
@@ -198,22 +199,34 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
         return clean
 
 
-def load_running() -> tuple[int, str] | None:
+def load_running_info() -> tuple[int, str, int | None] | None:
+    """Load `(port, key, pid)` from the `running` file (compatible with legacy 2-field files)."""
     parts = read_text("running").split()
-    if len(parts) != 2 or len(parts[1]) != 32:
+    if len(parts) not in (2, 3) or len(parts[1]) != 32:
         return None
     try:
         port = int(parts[0])
+        pid = int(parts[2]) if len(parts) == 3 else None
     except ValueError:
         return None
     if not (1 <= port <= 65535):
         return None
-    return port, parts[1]
+    if pid is not None and pid <= 0:
+        pid = None
+    return port, parts[1], pid
 
 
-def save_running(port: int, key: str) -> None:
+def load_running() -> tuple[int, str] | None:
+    info = load_running_info()
+    if info is None:
+        return None
+    return info[0], info[1]
+
+
+def save_running(port: int, key: str, pid: int | None = None) -> None:
     try:
-        write_private(path("running"), "%d %s" % (port, key))
+        owner_pid = os.getpid() if pid is None else int(pid)
+        write_private(path("running"), "%d %s %d" % (port, key, owner_pid), sync=False)
     except OSError:
         pass
 

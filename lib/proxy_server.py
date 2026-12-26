@@ -2,9 +2,7 @@
 
 import asyncio
 import logging
-import random
 import socket
-from asyncio.staggered import staggered_race
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Callable, Optional, Sequence, Type
@@ -15,6 +13,12 @@ logger = logging.getLogger("proxy")
 
 SocketAddress = tuple[str, int]
 Connection = tuple[asyncio.StreamReader, asyncio.StreamWriter]
+
+
+def _choose_addr(addrs: list[str]) -> str:
+    import random
+
+    return random.choice(addrs)
 
 
 def af_by_address(domain: str) -> int | None:
@@ -529,6 +533,8 @@ class AsyncProxyServer:
         resolved = await self.resolve_address(address_type, address)
 
         if resolved.ipv4 is not None and resolved.ipv6 is not None:
+            from asyncio.staggered import staggered_race
+
             ipv6_addr = resolved.ipv6
             ipv4_addr = resolved.ipv4
             result, _, exceptions = await staggered_race(
@@ -593,21 +599,21 @@ class AsyncProxyServer:
                 return_exceptions=True,
             )
             if not isinstance(ipv4, BaseException) and ipv4:
-                result.ipv4 = (random.choice(ipv4), port)
+                result.ipv4 = (ipv4[0] if len(ipv4) == 1 else _choose_addr(ipv4), port)
             if not isinstance(ipv6, BaseException) and ipv6:
-                result.ipv6 = (random.choice(ipv6), port)
+                result.ipv6 = (ipv6[0] if len(ipv6) == 1 else _choose_addr(ipv6), port)
         elif want_v4:
             try:
                 ipv4 = await self._resolve_family("A", domain)
                 if ipv4:
-                    result.ipv4 = (random.choice(ipv4), port)
+                    result.ipv4 = (ipv4[0] if len(ipv4) == 1 else _choose_addr(ipv4), port)
             except Exception:
                 pass
         elif want_v6:
             try:
                 ipv6 = await self._resolve_family("AAAA", domain)
                 if ipv6:
-                    result.ipv6 = (random.choice(ipv6), port)
+                    result.ipv6 = (ipv6[0] if len(ipv6) == 1 else _choose_addr(ipv6), port)
             except Exception:
                 pass
         return result

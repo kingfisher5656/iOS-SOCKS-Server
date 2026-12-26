@@ -1185,11 +1185,11 @@ class TestHotspotAutoStop(unittest.IsolatedAsyncioTestCase):
 
             run_task = asyncio.create_task(app.run())
             try:
-                # 1) Starts active while Hotspot is ON
+                # 1) Starts active while Hotspot is ON (keepalive activates asynchronously)
                 await self._wait_until(lambda: socks5._probe_tcp_port("127.0.0.1", sp, 0.2))
                 self.assertTrue(socks5._probe_tcp_port("127.0.0.1", hp, 0.2))
                 self.assertTrue(socks5._probe_tcp_port("127.0.0.1", wp, 0.2))
-                self.assertTrue(app.keepalive.status()["active"])
+                await self._wait_until(lambda: app.keepalive.status()["active"])
                 self.assertFalse(app.api_state()["proxy"]["paused"])
 
                 # 2) Brief drop (< grace) does NOT pause
@@ -1889,6 +1889,402 @@ class TestWebUIRecovery(unittest.TestCase):
             self.assertEqual(len(reopens), 0)
         finally:
             ui.stop()
+
+
+class TestFastStartup(unittest.IsolatedAsyncioTestCase):
+    async def _wait_until(self, predicate, timeout: float = 4.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            await asyncio.sleep(0.02)
+        self.fail("Condition not met within %.1fs" % timeout)
+
+    def _free_ports(self, n: int) -> list[int]:
+        ports: list[int] = []
+        socks: list[socket.socket] = []
+        try:
+            for _ in range(n):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.bind(("127.0.0.1", 0))
+                ports.append(s.getsockname()[1])
+                socks.append(s)
+        finally:
+            for s in socks:
+                s.close()
+        return ports
+
+    def test_no_getfqdn_on_wpad_and_webui_bind(self):
+        wp, ui_port = self._free_ports(2)
+        key = os.urandom(16).hex()
+        params = {
+            "proxy_host": "172.20.10.1",
+            "socks_port": 9876,
+            "http_port": 9877,
+            "tailnet_dns_suffixes": ["ts.net"],
+            "tailnet_routes": [],
+            "plain_hostnames_via_phone": True,
+        }
+        wpad = socks5.WpadServer("127.0.0.1", wp, lambda: params)
+        ui = webui.WebUI(ui_port, key, lambda: {"ok": True}, lambda p: {"ok": True})
+        with mock.patch.object(socket, "getfqdn", side_effect=AssertionError("getfqdn must not run on bind")):
+            wpad.start()
+            ui.start()
+            try:
+                self.assertTrue(ui.answers(0.5))
+                self.assertTrue(socks5._probe_tcp_port("127.0.0.1", wp, 0.5))
+            finally:
+                wpad.stop()
+                ui.stop()
+
+    def test_stale_running_file_dead_pid_skips_retry_window(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_stale_")
+        old_home = os.environ.get("IOS_SOCKS_HOME")
+        old_term = os.environ.get("TERM_PROGRAM")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+        try:
+            dead_port = self._free_ports(1)[0]
+            key = os.urandom(16).hex()
+
+            # 1) Desktop dead PID (99999999) skips 2.0s retry loop immediately
+            os.environ.pop("TERM_PROGRAM", None)
+            state.save_running(dead_port, key, pid=99999999)
+            t0 = time.monotonic()
+            found = socks5._check_existing_instance(retry_window=2.0, retry_delay=0.15)
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(found)
+            self.assertLess(elapsed, 0.4)
+
+            # 2) a-Shell mismatched PID (previous iOS process killed) skips 2.0s retry loop immediately
+            os.environ["TERM_PROGRAM"] = "a-Shell"
+            state.save_running(dead_port, key, pid=os.getpid() + 1)
+            t1 = time.monotonic()
+            found2 = socks5._check_existing_instance(retry_window=2.0, retry_delay=0.15)
+            elapsed2 = time.monotonic() - t1
+            self.assertIsNone(found2)
+            self.assertLess(elapsed2, 0.4)
+        finally:
+            if old_home is None:
+                os.environ.pop("IOS_SOCKS_HOME", None)
+            else:
+                os.environ["IOS_SOCKS_HOME"] = old_home
+            if old_term is None:
+                os.environ.pop("TERM_PROGRAM", None)
+            else:
+                os.environ["TERM_PROGRAM"] = old_term
+            state.remove_tree(tmp)
+
+    async def test_keepalive_does_not_block_startup(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_fast_")
+        old_home = os.environ.get("IOS_SOCKS_HOME")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+        hotspot_ifaces = [
+            _mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0"),
+            _mk_iface("bridge100", socket.AF_INET, "172.20.10.1", "255.255.255.240"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.99.0.5", "255.255.255.0"),
+        ]
+        sp, hp, wp = self._free_ports(3)
+        cfg = state.normalize_settings(
+            {
+                "listen_host": "127.0.0.1",
+                "socks_port": sp,
+                "http_port": hp,
+                "wpad_port": wp,
+                "keepalive": True,
+                "auto_stop_without_hotspot": True,
+            }
+        )
+        ka_release = threading.Event()
+
+        class SlowSilence:
+            def __init__(self):
+                ka_release.wait(timeout=2.0)
+
+            def check(self):
+                return False
+
+            def close(self):
+                pass
+
+        try:
+            with mock.patch.object(netinfo, "read_interfaces", return_value=list(hotspot_ifaces)):
+                app = socks5.ProxyApp(cfg, use_ui=False, watchdog_interval=0.5)
+                app.keepalive = awake.KeepAlive(silence_factory=SlowSilence, poll_interval=0.1)
+                app.stats.render_forever = lambda stop_event=None: stop_event.wait()
+
+                t0 = time.monotonic()
+                run_task = asyncio.create_task(app.run())
+                try:
+                    await self._wait_until(
+                        lambda: socks5._probe_tcp_port("127.0.0.1", sp, 0.2) and app.webui.answers(0.2),
+                        timeout=1.5,
+                    )
+                    startup_elapsed = time.monotonic() - t0
+                    self.assertLess(startup_elapsed, 0.4)
+                    self.assertTrue(socks5._probe_tcp_port("127.0.0.1", hp, 0.2))
+                    self.assertTrue(socks5._probe_tcp_port("127.0.0.1", wp, 0.2))
+
+                    # Keepalive is initializing asynchronously without blocking launch
+                    ka_st = app.keepalive.status()
+                    self.assertTrue(ka_st["enabled"])
+                    self.assertTrue(ka_st["starting"])
+                    self.assertFalse(ka_st["active"])
+
+                    # Release keepalive and verify it activates cleanly
+                    ka_release.set()
+                    await self._wait_until(lambda: app.keepalive.status()["active"])
+                    self.assertFalse(app.keepalive.status()["starting"])
+                finally:
+                    ka_release.set()
+                    app.request_stop()
+                    await asyncio.wait_for(run_task, timeout=4.0)
+        finally:
+            if old_home is None:
+                os.environ.pop("IOS_SOCKS_HOME", None)
+            else:
+                os.environ["IOS_SOCKS_HOME"] = old_home
+            state.remove_tree(tmp)
+
+    async def test_routing_toggle_during_resume_applied_immediately(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_rt_race_")
+        old_home = os.environ.get("IOS_SOCKS_HOME")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+        hotspot_ifaces = [
+            _mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0"),
+            _mk_iface("bridge100", socket.AF_INET, "172.20.10.1", "255.255.255.240"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.99.0.5", "255.255.255.0"),
+        ]
+        no_hotspot_ifaces = [_mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0")]
+        current_ifaces = {"list": no_hotspot_ifaces}
+        sp, hp, wp = self._free_ports(3)
+        cfg = state.normalize_settings(
+            {
+                "listen_host": "127.0.0.1",
+                "socks_port": sp,
+                "http_port": hp,
+                "wpad_port": wp,
+                "keepalive": False,
+                "auto_stop_without_hotspot": True,
+                "outgoing_routing": "system",
+            }
+        )
+        start_entered = asyncio.Event()
+        release_start = asyncio.Event()
+        try:
+            with mock.patch.object(netinfo, "read_interfaces", side_effect=lambda: list(current_ifaces["list"])):
+                app = socks5.ProxyApp(
+                    cfg,
+                    use_ui=False,
+                    foreground_probe=lambda: True,
+                    hotspot_loss_grace=0.5,
+                    watchdog_interval=0.5,
+                )
+                app.stats.render_forever = lambda stop_event=None: stop_event.wait()
+                orig_socks_start = app.socks_server.start
+
+                async def delayed_socks_start():
+                    start_entered.set()
+                    await release_start.wait()
+                    return await orig_socks_start()
+
+                app.socks_server.start = delayed_socks_start
+                run_task = asyncio.create_task(app.run())
+                try:
+                    await self._wait_until(lambda: app.webui.answers(0.2))
+                    self.assertTrue(app.api_state()["proxy"]["paused"])
+
+                    current_ifaces["list"] = hotspot_ifaces
+                    app._notify_watchdog()
+                    await asyncio.wait_for(start_entered.wait(), timeout=3.0)
+
+                    # Switch to pinned while resume is awaiting listener startup AND verify
+                    # routing is pushed to both proxy servers even before keepalive finishes
+                    apply_task = asyncio.create_task(
+                        asyncio.to_thread(app.apply_settings, {"outgoing_routing": "pinned"})
+                    )
+                    await self._wait_until(
+                        lambda: app.socks_server.pinned_mode and app.http_server.pinned_mode
+                    )
+                    self.assertEqual(app.socks_server.connect_host_ipv4, "10.99.0.5")
+                    release_start.set()
+                    res = await asyncio.wait_for(apply_task, timeout=4.0)
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(app.socks_server.pinned_mode)
+                    self.assertTrue(app.http_server.pinned_mode)
+                    self.assertEqual(app.socks_server.connect_host_ipv4, "10.99.0.5")
+                finally:
+                    release_start.set()
+                    app.request_stop()
+                    await asyncio.wait_for(run_task, timeout=4.0)
+        finally:
+            if old_home is None:
+                os.environ.pop("IOS_SOCKS_HOME", None)
+            else:
+                os.environ["IOS_SOCKS_HOME"] = old_home
+            state.remove_tree(tmp)
+
+    async def test_paused_startup_skips_dnspython_resolver_construction(self):
+        tmp = tempfile.mkdtemp(prefix="iossocks_paused_dns_")
+        old_home = os.environ.get("IOS_SOCKS_HOME")
+        os.environ["IOS_SOCKS_HOME"] = tmp
+        wifi_with_cell = [
+            _mk_iface("lo0", socket.AF_INET, "127.0.0.1", "255.0.0.0"),
+            _mk_iface("en0", socket.AF_INET, "192.168.1.20", "255.255.255.0"),
+            _mk_iface("pdp_ip0", socket.AF_INET, "10.99.0.5", "255.255.255.0"),
+        ]
+        sp, hp, wp = self._free_ports(3)
+        cfg = state.normalize_settings(
+            {
+                "listen_host": "127.0.0.1",
+                "socks_port": sp,
+                "http_port": hp,
+                "wpad_port": wp,
+                "keepalive": False,
+                "auto_stop_without_hotspot": True,
+            }
+        )
+        resolver_calls = {"count": 0}
+        try:
+            with mock.patch.object(netinfo, "read_interfaces", return_value=list(wifi_with_cell)):
+                app = socks5.ProxyApp(cfg, use_ui=False, foreground_probe=lambda: True, watchdog_interval=0.05)
+                orig_build = app._build_resolver_servers
+
+                def counted_build(use_sys):
+                    resolver_calls["count"] += 1
+                    return orig_build(use_sys)
+
+                app._build_resolver_servers = counted_build
+                app.stats.render_forever = lambda stop_event=None: stop_event.wait()
+                run_task = asyncio.create_task(app.run())
+                try:
+                    await self._wait_until(lambda: app.webui.answers(0.2))
+                    await asyncio.sleep(0.15)
+                    self.assertTrue(app.api_state()["proxy"]["paused"])
+                    self.assertEqual(resolver_calls["count"], 0)
+                finally:
+                    app.request_stop()
+                    await asyncio.wait_for(run_task, timeout=4.0)
+        finally:
+            if old_home is None:
+                os.environ.pop("IOS_SOCKS_HOME", None)
+            else:
+                os.environ["IOS_SOCKS_HOME"] = old_home
+            state.remove_tree(tmp)
+
+    def test_dashboard_html_inlines_safe_initial_state(self):
+        port = webui.pick_port()
+        key = os.urandom(16).hex()
+        ui = webui.WebUI(
+            port,
+            key,
+            lambda: {
+                "version": VERSION,
+                "app_name": "</script><script>alert(1)</script>",
+                "network": {"proxy_host": "172.20.10.1"},
+            },
+            lambda p: {"ok": True},
+        )
+        ui.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open("http://127.0.0.1:%d/%s/" % (port, key), timeout=2) as resp:
+                html_body = resp.read().decode("utf-8")
+            self.assertIn('"proxy_host": "172.20.10.1"', html_body)
+            self.assertNotIn("</script><script>alert(1)</script>", html_body)
+            self.assertIn("\\u003c/script>", html_body)
+            # GET / must NOT mark shown_at (only JS-initiated /api/state proves JS is alive)
+            self.assertEqual(ui._shown_at, 0.0)
+        finally:
+            ui.stop()
+
+    def test_startup_import_budget(self):
+        code = (
+            "import sys; sys.path.insert(0, %r); import socks5; "
+            "bad = [m for m in ('http.server', 'urllib.request', 'tarfile', 'argparse', 'lib.updater', 'lib.qr', 'html') if m in sys.modules]; "
+            "print(','.join(bad))" % ROOT
+        )
+        out = subprocess.check_output([sys.executable, "-c", code], text=True, timeout=10).strip()
+        self.assertEqual(out, "", "Unexpected heavy modules imported at startup: %s" % out)
+
+        # Command launcher --version must not import asyncio
+        ver_code = (
+            "import runpy, sys\n"
+            "sys.path.insert(0, %r)\n"
+            "sys.argv = [%r, '--version']\n"
+            "try:\n"
+            "    runpy.run_path(%r, run_name='__main__')\n"
+            "except SystemExit as e:\n"
+            "    assert e.code == 0\n"
+            "assert 'asyncio' not in sys.modules, 'asyncio imported for --version'\n"
+            % (ROOT, os.path.join(ROOT, "lib", "command.py"), os.path.join(ROOT, "lib", "command.py"))
+        )
+        out2 = subprocess.check_output([sys.executable, "-c", ver_code], text=True, timeout=10)
+        self.assertIn(VERSION, out2)
+
+    async def test_http_proxy_post_body_and_edge_cases(self):
+        received = {"req": b""}
+
+        async def origin(reader, writer):
+            try:
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+                body = await asyncio.wait_for(reader.readexactly(5), timeout=2.0)
+                received["req"] = head + body
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        orig_srv = await asyncio.start_server(origin, "127.0.0.1", 0)
+        orig_port = orig_srv.sockets[0].getsockname()[1]
+        srv = AsyncProxyServer(AsyncHTTPProxyHandler, listen_hosts="127.0.0.1", listen_port=0, idle_timeout=5.0)
+        raw = await srv.start()
+        port = raw.sockets[0].getsockname()[1]
+        try:
+            # 1) POST with body + duplicate Cookie headers preserved
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(
+                (
+                    "POST http://127.0.0.1:%d/submit?a=1 HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:%d\r\n"
+                    "Cookie: k1=v1\r\n"
+                    "Cookie: k2=v2\r\n"
+                    "Content-Length: 5\r\n\r\n"
+                    "hello" % (orig_port, orig_port)
+                ).encode()
+            )
+            w.write_eof()
+            await w.drain()
+            resp = await asyncio.wait_for(r.read(), timeout=3.0)
+            self.assertIn(b"200 OK", resp)
+            self.assertIn(b"POST /submit?a=1 HTTP/1.1", received["req"])
+            self.assertIn(b"Cookie: k1=v1", received["req"])
+            self.assertIn(b"Cookie: k2=v2", received["req"])
+            self.assertTrue(received["req"].endswith(b"hello"))
+            w.close()
+            await w.wait_closed()
+
+            # 2) Bad scheme -> 400
+            r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+            w2.write(b"GET ftp://example.com/file HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            await w2.drain()
+            err2 = await asyncio.wait_for(r2.read(), timeout=3.0)
+            self.assertIn(b"400 Bad Request", err2)
+            w2.close()
+            await w2.wait_closed()
+
+            # 3) Too many headers -> 431
+            r3, w3 = await asyncio.open_connection("127.0.0.1", port)
+            w3.write(b"GET http://127.0.0.1/ HTTP/1.1\r\n" + (b"X-Pad: 1\r\n" * 260) + b"\r\n")
+            await w3.drain()
+            err3 = await asyncio.wait_for(r3.read(), timeout=3.0)
+            self.assertIn(b"431", err3)
+            w3.close()
+            await w3.wait_closed()
+        finally:
+            await srv.stop()
+            orig_srv.close()
+            await orig_srv.wait_closed()
 
 
 if __name__ == "__main__":

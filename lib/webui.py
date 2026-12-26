@@ -5,10 +5,12 @@ Security model (matches BariStore's `web.py`):
 - Every dashboard/API route requires a random 128-bit hex path key (`/<key>/...`).
 - Checks `Host` header against `127.0.0.1:<port>` / `localhost:<port>` to prevent
   DNS rebinding.
-- Uses an interruptible `ThreadingHTTPServer` (`socketpair` + `selectors`) so
-  idle servers incur zero periodic wakeups while shutting down immediately.
+- Uses a zero-dependency interruptible HTTP/1.0 server (`socketpair` + `selectors`)
+  so startup avoids importing `http.server`/`email`/`shutil`/`urllib.request`,
+  idle servers incur zero periodic wakeups, and shutdown completes immediately.
 """
 
+import errno
 import functools
 import json
 import logging
@@ -17,39 +19,114 @@ import selectors
 import socket
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import VERSION, qr
+from . import VERSION
 
 logger = logging.getLogger("webui")
 
 HEAD_WAIT = 15
+MAX_HEAD_BYTES = 16384
+MAX_HEAD_LINES = 128
+MAX_BODY_BYTES = 65536
 DROPPED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout)
+
+_HTTP_REASONS = {
+    200: "OK",
+    204: "No Content",
+    301: "Moved Permanently",
+    400: "Bad Request",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    413: "Payload Too Large",
+    431: "Request Header Fields Too Large",
+    500: "Internal Server Error",
+}
 
 
 @functools.lru_cache(maxsize=8)
 def _cached_qr_svg(target: str) -> str:
+    from . import qr
+
     return qr.to_svg(target)
 
 
-class InterruptibleThreadingHTTPServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer that blocks with zero idle polling via a local socketpair."""
+def _parse_query(query: str) -> dict[str, list[str]]:
+    """Minimal query-string parser (avoids importing urllib.parse at startup)."""
+    out: dict[str, list[str]] = {}
+    if not query:
+        return out
+    for part in query.split("&"):
+        if not part:
+            continue
+        k, eq, v = part.partition("=")
+        out.setdefault(k, []).append(v if eq else "")
+    return out
 
-    daemon_threads = True
-    allow_reuse_address = True
 
-    def __init__(self, server_address, RequestHandlerClass, bind_and_activate: bool = True) -> None:
+class HTTPRequest:
+    """Parsed HTTP/1.x request passed to an `InterruptibleHTTPServer` handler."""
+
+    __slots__ = ("method", "path", "headers", "body", "client_address", "content_length")
+
+    def __init__(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes,
+        client_address: tuple[Any, ...],
+        content_length: int,
+    ) -> None:
+        self.method = method
+        self.path = path
+        self.headers = headers
+        self.body = body
+        self.client_address = client_address
+        self.content_length = content_length
+
+    def header(self, name: str, default: str = "") -> str:
+        return self.headers.get(name.lower(), default)
+
+
+class InterruptibleHTTPServer:
+    """Lightweight threaded HTTP/1.0 server with zero idle polling via a local socketpair."""
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_fn: Callable[[HTTPRequest], tuple[int, bytes | str, str, list[tuple[str, str]]]],
+        *,
+        timeout: float = HEAD_WAIT,
+        max_body: int = MAX_BODY_BYTES,
+        log_name: str = "webui",
+    ) -> None:
+        self.server_address = server_address
+        self._handler_fn = handler_fn
+        self._timeout = timeout
+        self._max_body = max_body
+        self._logger = logging.getLogger(log_name)
         self._wake_lock = threading.Lock()
         self._wake_r: socket.socket | None = None
         self._wake_w: socket.socket | None = None
         self._stop_requested = False
         self._served_done = threading.Event()
         self._served_done.set()
-        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+        host, port = server_address
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+            sock.listen(64)
+            sock.setblocking(False)
+        except BaseException:
+            sock.close()
+            raise
+        self.socket = sock
+
         try:
             r, w = socket.socketpair()
             r.setblocking(False)
@@ -60,26 +137,139 @@ class InterruptibleThreadingHTTPServer(ThreadingHTTPServer):
             self._wake_r = None
             self._wake_w = None
 
+    def _send_raw(
+        self,
+        conn: socket.socket,
+        code: int,
+        body: bytes | str = b"",
+        content_type: str = "text/plain; charset=utf-8",
+        extra: list[tuple[str, str]] | tuple[tuple[str, str], ...] = (),
+        *,
+        head_only: bool = False,
+    ) -> None:
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        reason = _HTTP_REASONS.get(code, "OK")
+        lines = [
+            "HTTP/1.0 %d %s\r\n" % (code, reason),
+            "Content-Type: %s\r\n" % content_type,
+            "Content-Length: %d\r\n" % len(raw),
+        ]
+        for k, v in extra:
+            lines.append("%s: %s\r\n" % (k, v))
+        lines.append("\r\n")
+        head = "".join(lines).encode("latin-1", "replace")
+        conn.sendall(head if head_only else head + raw)
+
+    def _handle_client(self, conn: socket.socket, client_address: tuple[Any, ...]) -> None:
+        try:
+            conn.settimeout(self._timeout)
+            buf = bytearray()
+            sep_idx = -1
+            sep_len = 4
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf.extend(chunk)
+                idx = buf.find(b"\r\n\r\n")
+                if idx >= 0:
+                    sep_idx = idx
+                    sep_len = 4
+                    break
+                idx = buf.find(b"\n\n")
+                if idx >= 0:
+                    sep_idx = idx
+                    sep_len = 2
+                    break
+                if len(buf) > MAX_HEAD_BYTES:
+                    self._send_raw(conn, 431)
+                    return
+
+            head_bytes = bytes(buf[:sep_idx])
+            rest = bytes(buf[sep_idx + sep_len :])
+            raw_lines = head_bytes.splitlines()
+            if not raw_lines:
+                return
+            if len(raw_lines) > MAX_HEAD_LINES:
+                self._send_raw(conn, 431)
+                return
+
+            req_parts = raw_lines[0].decode("iso-8859-1").split()
+            if len(req_parts) != 3 or not req_parts[2].startswith("HTTP/"):
+                self._send_raw(conn, 400)
+                return
+            method, path = req_parts[0], req_parts[1]
+
+            headers: dict[str, str] = {}
+            for raw_line in raw_lines[1:]:
+                text = raw_line.decode("iso-8859-1")
+                colon = text.find(":")
+                if colon > 0:
+                    headers[text[:colon].strip().lower()] = text[colon + 1 :].strip()
+
+            cl_raw = headers.get("content-length")
+            content_length = 0
+            if cl_raw is not None:
+                try:
+                    content_length = int(cl_raw)
+                except ValueError:
+                    self._send_raw(conn, 400)
+                    return
+                if content_length < 0 or content_length > self._max_body:
+                    self._send_raw(conn, 413)
+                    return
+
+            body = b""
+            if content_length > 0:
+                if len(rest) >= content_length:
+                    body = rest[:content_length]
+                else:
+                    body_buf = bytearray(rest)
+                    while len(body_buf) < content_length:
+                        part = conn.recv(min(16384, content_length - len(body_buf)))
+                        if not part:
+                            return
+                        body_buf.extend(part)
+                    body = bytes(body_buf)
+
+            req = HTTPRequest(method, path, headers, body, client_address, content_length)
+            code, resp_body, ctype, extra = self._handler_fn(req)
+            self._send_raw(
+                conn,
+                code,
+                resp_body,
+                ctype,
+                extra,
+                head_only=(method == "HEAD"),
+            )
+        except DROPPED:
+            pass
+        except OSError as exc:
+            self._logger.debug("http error: %s", exc)
+        except Exception as exc:
+            self._logger.debug("http handler error: %s", exc)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
     def serve_forever(self, poll_interval: float = 0.5) -> None:
         with self._wake_lock:
+            if self._stop_requested:
+                return
             wake_r = self._wake_r
-            if wake_r is None:
-                use_fallback = True
-            else:
-                use_fallback = False
-                self._served_done.clear()
-
-        if use_fallback:
-            super().serve_forever(poll_interval=poll_interval)
-            return
+            self._served_done.clear()
 
         selector = selectors.DefaultSelector()
         try:
-            selector.register(self, selectors.EVENT_READ)
-            selector.register(wake_r, selectors.EVENT_READ)
+            selector.register(self.socket, selectors.EVENT_READ)
+            if wake_r is not None:
+                selector.register(wake_r, selectors.EVENT_READ)
+            timeout = None if wake_r is not None else poll_interval
             while not self._stop_requested:
                 try:
-                    ready = selector.select()
+                    ready = selector.select(timeout=timeout)
                 except (OSError, ValueError):
                     if self._stop_requested:
                         break
@@ -87,15 +277,42 @@ class InterruptibleThreadingHTTPServer(ThreadingHTTPServer):
                 if self._stop_requested:
                     break
                 for key, _ in ready:
-                    if key.fileobj is wake_r:
+                    if wake_r is not None and key.fileobj is wake_r:
                         try:
                             wake_r.recv(64)
                         except OSError:
                             pass
                         if self._stop_requested:
                             break
-                    elif key.fileobj is self:
-                        self._handle_request_noblock()
+                    elif key.fileobj is self.socket:
+                        fatal_sock = False
+                        while not self._stop_requested:
+                            try:
+                                conn, addr = self.socket.accept()
+                            except BlockingIOError:
+                                break
+                            except OSError as exc:
+                                if exc.errno in (errno.EMFILE, errno.ENFILE):
+                                    time.sleep(0.05)
+                                    break
+                                if exc.errno in (errno.EBADF, errno.EINVAL, errno.ENOTSOCK, errno.ENOTCONN):
+                                    fatal_sock = True
+                                    break
+                                break
+                            try:
+                                threading.Thread(
+                                    target=self._handle_client,
+                                    args=(conn, addr),
+                                    daemon=True,
+                                ).start()
+                            except RuntimeError as exc:
+                                self._logger.debug("http worker start failed: %s", exc)
+                                try:
+                                    conn.close()
+                                except OSError:
+                                    pass
+                        if fatal_sock:
+                            return
         finally:
             try:
                 selector.close()
@@ -107,10 +324,6 @@ class InterruptibleThreadingHTTPServer(ThreadingHTTPServer):
         with self._wake_lock:
             self._stop_requested = True
             wake_w = self._wake_w
-            use_fallback = self._wake_r is None
-        if use_fallback:
-            super().shutdown()
-            return
         if wake_w is not None:
             try:
                 wake_w.send(b"\x01")
@@ -119,7 +332,10 @@ class InterruptibleThreadingHTTPServer(ThreadingHTTPServer):
         self._served_done.wait(timeout=5.0)
 
     def server_close(self) -> None:
-        super().server_close()
+        try:
+            self.socket.close()
+        except OSError:
+            pass
         with self._wake_lock:
             wake_r, self._wake_r = self._wake_r, None
             wake_w, self._wake_w = self._wake_w, None
@@ -129,6 +345,9 @@ class InterruptibleThreadingHTTPServer(ThreadingHTTPServer):
                     sock.close()
                 except OSError:
                     pass
+
+
+InterruptibleThreadingHTTPServer = InterruptibleHTTPServer
 
 
 def pick_port(preferred: int | None = None) -> int:
@@ -155,9 +374,6 @@ def pick_port(preferred: int | None = None) -> int:
         return s.getsockname()[1]
 
 
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
 def ask_running(
     port: int,
     key: str,
@@ -165,18 +381,40 @@ def ask_running(
     body: dict[str, Any] | None = None,
     timeout: float = 2.0,
 ) -> dict[str, Any] | None:
-    """Query a running instance's loopback API; returns JSON dict or None."""
-    url = "http://127.0.0.1:%d/%s/%s" % (port, key, path.lstrip("/"))
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Host": "127.0.0.1:%d" % port}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    """Query a running instance's loopback API over raw socket; returns JSON dict or None."""
     try:
-        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                return None
-            return json.loads(resp.read().decode("utf-8"))
+        target = "/%s/%s" % (key, path.lstrip("/"))
+        if body is not None:
+            raw_body = json.dumps(body).encode("utf-8")
+            req = (
+                "POST %s HTTP/1.0\r\n"
+                "Host: 127.0.0.1:%d\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: %d\r\n\r\n" % (target, port, len(raw_body))
+            ).encode("ascii") + raw_body
+        else:
+            req = (
+                "GET %s HTTP/1.0\r\n"
+                "Host: 127.0.0.1:%d\r\n\r\n" % (target, port)
+            ).encode("ascii")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(("127.0.0.1", port))
+            s.sendall(req)
+            chunks = bytearray()
+            while len(chunks) < 2 * 1024 * 1024:
+                part = s.recv(8192)
+                if not part:
+                    break
+                chunks.extend(part)
+        sep = chunks.find(b"\r\n\r\n")
+        if sep < 0:
+            return None
+        status_line = bytes(chunks[: chunks.find(b"\r\n")]).decode("iso-8859-1")
+        parts = status_line.split()
+        if len(parts) < 2 or parts[1] != "200":
+            return None
+        return json.loads(bytes(chunks[sep + 4 :]).decode("utf-8"))
     except Exception:
         return None
 
@@ -1087,6 +1325,9 @@ function renderHome(s) {
   } else if (paused && s.settings.keepalive) {
     setClass('pill-keepalive', 'pill warn');
     setText('ka-txt', 'Keepalive: Paused');
+  } else if (s.keepalive.enabled && s.keepalive.starting) {
+    setClass('pill-keepalive', 'pill');
+    setText('ka-txt', 'Keepalive: Starting…');
   } else if (s.keepalive.enabled) {
     setClass('pill-keepalive', 'pill warn');
     setText('ka-txt', 'Keepalive: Unavailable');
@@ -1155,6 +1396,8 @@ function renderSettings(s) {
     setText('ka-sub', 'Silent mixed audio running' + (s.keepalive.restarts ? ' (' + s.keepalive.restarts + ' recoveries)' : ''));
   } else if (paused && s.settings.keepalive) {
     setText('ka-sub', 'Paused while Hotspot is off — resumes in foreground');
+  } else if (s.keepalive.enabled && s.keepalive.starting) {
+    setText('ka-sub', 'Starting silent mixed audio…');
   } else if (s.keepalive.enabled) {
     setText('ka-sub', s.keepalive.error || 'Only active on iOS (a-Shell / a-Shell mini)');
   } else {
@@ -1195,7 +1438,8 @@ function renderRoute(s, route) {
 function schedulePoll() {
   clearTimeout(pollTimer);
   if (stopped || document.hidden) return;
-  const interval = activeRoute === 'home' ? 1000 : 3000;
+  const startingKa = !!(lastState && lastState.keepalive && lastState.keepalive.starting);
+  const interval = startingKa ? 300 : (activeRoute === 'home' ? 1000 : 3000);
   pollTimer = setTimeout(poll, interval);
 }
 
@@ -1251,19 +1495,27 @@ window.addEventListener('pagehide', () => {
   notifyHidden(true);
 });
 
+const INIT_STATE = /*__INIT_STATE__*/null;
+if (INIT_STATE && typeof INIT_STATE === 'object' && INIT_STATE.network) {
+  lastState = INIT_STATE;
+  renderRoute(INIT_STATE, activeRoute);
+}
 poll();
 </script>
 </body>
 </html>
 """
 
+_HTML_HEAD_BYTES, _HTML_TAIL_BYTES = DASHBOARD_HTML.encode("utf-8").split(
+    b"/*__INIT_STATE__*/null", 1
+)
 
-class _DashboardServer(InterruptibleThreadingHTTPServer):
-    def handle_error(self, request, client_address) -> None:
-        import sys
-        exc = sys.exc_info()[1]
-        if not isinstance(exc, DROPPED):
-            logger.debug("webui error: %s", exc)
+
+_COMMON_HEADERS = (
+    ("Cache-Control", "no-store"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+)
 
 
 class WebUI:
@@ -1300,7 +1552,7 @@ class WebUI:
         self.page_wait = max(0.05, float(page_wait))
         self.cui_idle = max(0.05, float(cui_idle))
 
-        self._server: _DashboardServer | None = None
+        self._server: InterruptibleHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._watch_thread: threading.Thread | None = None
         self._stopped = threading.Event()
@@ -1355,144 +1607,112 @@ class WebUI:
     def url(self) -> str:
         return "http://127.0.0.1:%d/%s/" % (self.port, self.key)
 
-    def _make_handler(self):
-        ui = self
+    def _render_dashboard_html(self) -> bytes:
+        try:
+            init_json = (
+                json.dumps(self.get_state())
+                .replace("<", "\\u003c")
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029")
+                .encode("utf-8")
+            )
+        except Exception:
+            init_json = b"null"
+        return _HTML_HEAD_BYTES + init_json + _HTML_TAIL_BYTES
 
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.0"
-            timeout = HEAD_WAIT
+    def _handle_request(
+        self, req: HTTPRequest
+    ) -> tuple[int, bytes | str, str, list[tuple[str, str]]]:
+        def resp(
+            code: int,
+            body: bytes | str = b"",
+            kind: str = "text/plain; charset=utf-8",
+            extra: list[tuple[str, str]] | tuple[tuple[str, str], ...] = (),
+        ) -> tuple[int, bytes | str, str, list[tuple[str, str]]]:
+            hdrs = list(_COMMON_HEADERS)
+            if extra:
+                hdrs.extend(extra)
+            return code, body, kind, hdrs
 
-            def log_message(self, fmt, *args):
-                pass
+        host = req.header("host")
+        if host not in ("127.0.0.1:%d" % self.port, "localhost:%d" % self.port):
+            return resp(403)
+        rest = req.path.lstrip("/")
+        key, slash, route = rest.partition("/")
+        if key != self.key:
+            return resp(404)
+        if not slash:
+            return resp(301, extra=[("Location", "/%s/" % self.key)])
+        route, _, query = ("/" + route).partition("?")
 
-            def _send(self, code: int, body: bytes | str = b"", kind: str = "text/plain; charset=utf-8", extra=()):
-                raw = body.encode("utf-8") if isinstance(body, str) else body
-                try:
-                    self.send_response(code)
-                    self.send_header("Content-Type", kind)
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("X-Content-Type-Options", "nosniff")
-                    self.send_header("Referrer-Policy", "no-referrer")
-                    for k, v in extra:
-                        self.send_header(k, v)
-                    self.end_headers()
-                    self.wfile.write(raw)
-                except DROPPED:
-                    pass
-
-            def _check_host(self) -> bool:
-                host = self.headers.get("Host") or ""
-                return host in ("127.0.0.1:%d" % ui.port, "localhost:%d" % ui.port)
-
-            def _route(self) -> tuple[str, str] | None:
-                if not self._check_host():
-                    self._send(403)
-                    return None
-                rest = self.path.lstrip("/")
-                key, slash, route = rest.partition("/")
-                if key != ui.key:
-                    self._send(404)
-                    return None
-                if not slash:
-                    self._send(301, extra=[("Location", "/%s/" % ui.key)])
-                    return None
-                route, _, query = ("/" + route).partition("?")
-                return route, query
-
-            def do_GET(self):
-                routed = self._route()
-                if routed is None:
-                    return
-                route, query = routed
-                if route == "/":
-                    ui.mark_ui_opened()
-                    ui._record_ok()
-                    self._send(200, DASHBOARD_HTML, "text/html; charset=utf-8")
-                elif route == "/api/ping":
-                    self._send(
-                        200,
-                        json.dumps({"ok": True, "version": VERSION, "pid": os.getpid()}),
-                        "application/json",
-                    )
-                elif route == "/api/state":
-                    qs = urllib.parse.parse_qs(query, keep_blank_values=True)
-                    if "passive" not in qs:
-                        if "hidden" in qs:
-                            ui._record_hidden()
-                        else:
-                            ui._record_shown(mark_open=True)
+        if req.method in ("GET", "HEAD"):
+            if route == "/":
+                self.mark_ui_opened()
+                self._record_ok()
+                return resp(200, self._render_dashboard_html(), "text/html; charset=utf-8")
+            if route == "/api/ping":
+                return resp(
+                    200,
+                    json.dumps({"ok": True, "version": VERSION, "pid": os.getpid()}),
+                    "application/json",
+                )
+            if route == "/api/state":
+                qs = _parse_query(query)
+                if "passive" not in qs:
+                    if "hidden" in qs:
+                        self._record_hidden()
                     else:
-                        ui._record_ok()
-                    self._send(200, json.dumps(ui.get_state()), "application/json")
-                elif route == "/api/qr":
-                    ui._record_ok()
-                    qs = urllib.parse.parse_qs(query)
-                    kind = (qs.get("kind") or ["clash"])[0]
-                    urls = ui.get_state().get("urls") or {}
-                    target = urls.get("clash_page") if kind == "page" else urls.get("clash_yaml")
-                    if not target:
-                        self._send(404)
-                        return
-                    try:
-                        svg = _cached_qr_svg(str(target))
-                    except ValueError as e:
-                        self._send(400, str(e))
-                        return
-                    self._send(200, svg, "image/svg+xml; charset=utf-8")
+                        self._record_shown(mark_open=True)
                 else:
-                    self._send(404)
+                    self._record_ok()
+                return resp(200, json.dumps(self.get_state()), "application/json")
+            if route == "/api/qr":
+                self._record_ok()
+                qs = _parse_query(query)
+                kind = (qs.get("kind") or ["clash"])[0]
+                urls = self.get_state().get("urls") or {}
+                target = urls.get("clash_page") if kind == "page" else urls.get("clash_yaml")
+                if not target:
+                    return resp(404)
+                try:
+                    svg = _cached_qr_svg(str(target))
+                except ValueError as e:
+                    return resp(400, str(e))
+                return resp(200, svg, "image/svg+xml; charset=utf-8")
+            return resp(404)
 
-            def do_POST(self):
-                routed = self._route()
-                if routed is None:
-                    return
-                route, _ = routed
-                if route == "/api/hidden":
-                    try:
-                        length = int(self.headers.get("Content-Length") or 0)
-                    except ValueError:
-                        self._send(400)
-                        return
-                    if length < 0 or length > 1024:
-                        self._send(413)
-                        return
-                    if length:
-                        self.rfile.read(length)
-                    ui._record_hidden()
-                    self._send(204)
-                    return
-                if route != "/api/action":
-                    self._send(404)
-                    return
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
-                    self._send(400)
-                    return
-                if length < 0 or length > 65536:
-                    self._send(413)
-                    return
-                raw = self.rfile.read(length) if length else b"{}"
-                try:
-                    payload = json.loads(raw.decode("utf-8"))
-                except ValueError:
-                    self._send(400)
-                    return
-                if not isinstance(payload, dict):
-                    self._send(400)
-                    return
-                ui._record_ok()
-                try:
-                    result = ui.on_action(payload)
-                except Exception as e:
-                    result = {"ok": False, "message": str(e)}
-                self._send(200, json.dumps(result), "application/json")
+        if req.method == "POST":
+            if route == "/api/hidden":
+                if req.content_length > 1024:
+                    return resp(413)
+                self._record_hidden()
+                return resp(204)
+            if route != "/api/action":
+                return resp(404)
+            raw = req.body if req.content_length else b"{}"
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                return resp(400)
+            if not isinstance(payload, dict):
+                return resp(400)
+            self._record_ok()
+            try:
+                result = self.on_action(payload)
+            except Exception as e:
+                result = {"ok": False, "message": str(e)}
+            return resp(200, json.dumps(result), "application/json")
 
-        return Handler
+        return resp(405)
 
     def _start_server_locked(self) -> None:
-        srv = _DashboardServer(("127.0.0.1", self.port), self._make_handler())
+        srv = InterruptibleHTTPServer(
+            ("127.0.0.1", self.port),
+            self._handle_request,
+            timeout=HEAD_WAIT,
+            max_body=MAX_BODY_BYTES,
+            log_name="webui",
+        )
 
         def _serve() -> None:
             try:

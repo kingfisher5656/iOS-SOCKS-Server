@@ -1,10 +1,7 @@
+"""Lightweight async HTTP/HTTPS CONNECT proxy handler (zero http.server/email import overhead)."""
+
 import asyncio
-import copy
-import io
 import logging
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler
-from urllib import parse
 
 from . import status
 from .proxy_server import (
@@ -19,42 +16,134 @@ logger = logging.getLogger("http")
 
 HEADER_TIMEOUT = 30.0
 MAX_HEADER_LINES = 256
+MAX_LINE_BYTES = 65536
+
+_STATUS_PHRASES = {
+    200: "OK",
+    400: "Bad Request",
+    431: "Request Header Fields Too Large",
+    501: "Not Implemented",
+    502: "Bad Gateway",
+}
+
+_ALLOWED_VERBS = frozenset(("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"))
 
 
 def split_host_port(authority: str, default_port: int) -> SocketAddress:
     """Split "host", "host:port", "[IPv6]" or "[IPv6]:port"; ValueError if invalid."""
-    parts = parse.urlsplit("//" + authority)
-    host = parts.hostname
-    if not host or parts.path or parts.query or parts.fragment:
+    if not authority or any(ch in authority for ch in ("/", "?", "#", "@", " ", "\t", "\r", "\n")):
         raise ValueError("bad address %r" % authority)
-    port = parts.port
-    return host, default_port if port is None else port
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end <= 1:
+            raise ValueError("bad address %r" % authority)
+        host = authority[1:end].lower()
+        rest = authority[end + 1 :]
+        if not rest:
+            return host, default_port
+        if not rest.startswith(":") or len(rest) == 1:
+            raise ValueError("bad address %r" % authority)
+        port_str = rest[1:]
+    elif ":" in authority:
+        host, port_str = authority.rsplit(":", 1)
+        if not host or ":" in host or not port_str:
+            raise ValueError("bad address %r" % authority)
+        host = host.lower()
+    else:
+        return authority.lower(), default_port
+
+    if not port_str.isdigit():
+        raise ValueError("bad address %r" % authority)
+    port = int(port_str)
+    if not (0 <= port <= 65535):
+        raise ValueError("bad address %r" % authority)
+    return host, port
 
 
-class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
+def _parse_proxy_url(raw_url: str) -> tuple[str, str, str]:
+    """Parse an absolute proxy URL into `(scheme, netloc, target_path)`."""
+    if "#" in raw_url:
+        raise ValueError("fragment not allowed")
+    idx = raw_url.find("://")
+    if idx <= 0:
+        raise ValueError("missing scheme")
+    scheme = raw_url[:idx].lower()
+    rest = raw_url[idx + 3 :]
+    slash = rest.find("/")
+    semi = rest.find(";")
+    qmark = rest.find("?")
+    cut_points = [p for p in (slash, semi, qmark) if p >= 0]
+    if cut_points:
+        cut = min(cut_points)
+        netloc = rest[:cut]
+        target_path = rest[cut:]
+        if not target_path.startswith("/"):
+            target_path = "/" + target_path
+    else:
+        netloc = rest
+        target_path = "/"
+    if not netloc:
+        raise ValueError("missing netloc")
+    return scheme, netloc, target_path
+
+
+class AsyncHTTPProxyHandler(AsyncProxyHandler):
     def __init__(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         server: "AsyncProxyServer",
     ):
-        AsyncProxyHandler.__init__(self, reader, writer, server)
-        # Skip BaseHTTPRequestHandler.__init__ since it automatically calls setup/handle/finish.
-        self.wfile = writer
+        super().__init__(reader, writer, server)
+        self.command = ""
+        self.path = ""
+        self.request_version = "HTTP/1.1"
+        self.headers: list[tuple[str, str]] = []
+
+    def send_error(self, code: int, message: str | None = None) -> None:
+        phrase = _STATUS_PHRASES.get(code, "Error")
+        detail = message or phrase
+        logger.error("%s: code %d, message %s", self.log_tag, code, detail)
+        body = ("%d %s: %s\n" % (code, phrase, detail)).encode("utf-8", "replace")
+        head = (
+            "HTTP/1.1 %d %s\r\n"
+            "Content-Type: text/plain; charset=utf-8\r\n"
+            "Content-Length: %d\r\n"
+            "Connection: close\r\n\r\n" % (code, phrase, len(body))
+        ).encode("ascii")
+        self.writer.write(head if self.command == "HEAD" else head + body)
 
     async def handle(self) -> None:
         try:
             try:
-                self.raw_requestline = await asyncio.wait_for(
+                raw_requestline = await asyncio.wait_for(
                     self.reader.readline(), timeout=HEADER_TIMEOUT
                 )
             except asyncio.TimeoutError:
                 return
-            if not self.raw_requestline:
+            if not raw_requestline:
+                return
+            if len(raw_requestline) > MAX_LINE_BYTES:
+                self.send_error(400, "Request line too long")
+                await self.writer.drain()
                 return
 
-            # Read headers non-blockingly into an in-memory rfile for parse_request().
-            headers = bytearray()
+            try:
+                req_line = raw_requestline.decode("iso-8859-1").rstrip("\r\n")
+            except UnicodeDecodeError:
+                self.send_error(400, "Bad request syntax")
+                await self.writer.drain()
+                return
+
+            words = req_line.split()
+            if len(words) != 3 or not words[2].startswith("HTTP/"):
+                self.send_error(400, "Bad request syntax (%r)" % req_line)
+                await self.writer.drain()
+                return
+
+            self.command, self.path, self.request_version = words
+
+            headers: list[tuple[str, str]] = []
             lines_read = 0
             while True:
                 try:
@@ -63,33 +152,28 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
                     )
                 except asyncio.TimeoutError:
                     return
-                headers += line
                 if line in (b"\r\n", b"\n", b""):
                     break
                 lines_read += 1
-                if lines_read > MAX_HEADER_LINES:
-                    self.request_version = "HTTP/1.1"
-                    self.send_error(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE)
+                if lines_read > MAX_HEADER_LINES or len(line) > MAX_LINE_BYTES:
+                    self.send_error(431)
                     await self.writer.drain()
                     return
-            self.rfile = io.BytesIO(headers)
+                text = line.decode("iso-8859-1").rstrip("\r\n")
+                colon = text.find(":")
+                if colon > 0:
+                    headers.append((text[:colon].strip(), text[colon + 1 :].strip()))
+            self.headers = headers
 
-            if not self.parse_request():
-                try:
-                    await self.writer.drain()
-                except OSError:
-                    pass
-                return
-
-            mname = "do_" + self.command
-            if not hasattr(self, mname):
-                self.send_error(
-                    HTTPStatus.NOT_IMPLEMENTED, "Unsupported method (%r)" % self.command
-                )
+            if self.command == "CONNECT":
+                await self.do_CONNECT()
+            elif self.command in _ALLOWED_VERBS:
+                await self.do_verb()
+            else:
+                self.send_error(501, "Unsupported method (%r)" % self.command)
                 await self.writer.drain()
                 return
 
-            await getattr(self, mname)()
             if not self.writer.is_closing():
                 await self.writer.drain()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
@@ -99,17 +183,11 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
         finally:
             await safe_close_writer(self.writer)
 
-    def log_error(self, format, *args):
-        logger.error("%s: " + format, self.log_tag, *args)
-
-    def log_message(self, format, *args):
-        logger.info("%s: " + format, self.log_tag, *args)
-
     async def do_CONNECT(self) -> None:
         try:
             address = split_host_port(self.path, 443)
         except ValueError:
-            self.send_error(HTTPStatus.BAD_REQUEST, "bad address %s" % self.path)
+            self.send_error(400, "bad address %s" % self.path)
             return
 
         try:
@@ -118,14 +196,13 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
             )
         except Exception as e:
             self.send_error(
-                HTTPStatus.BAD_GATEWAY,
+                502,
                 "Unable to connect to host %s: %s: %s" % (address, type(e).__name__, e),
             )
             return
 
         try:
-            self.send_response(200, "Connection established")
-            self.end_headers()
+            self.writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
             await self.writer.drain()
             await self.tcp_forward(connection)
         finally:
@@ -133,28 +210,22 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
 
     async def do_verb(self) -> None:
         try:
-            (scm, netloc, path, params, query, fragment) = parse.urlparse(
-                self.path, "http"
-            )
+            scm, netloc, target_path = _parse_proxy_url(self.path)
         except ValueError:
-            self.send_error(HTTPStatus.BAD_REQUEST, "bad url %s" % self.path)
+            self.send_error(400, "bad url %s" % self.path)
             return
         if scm == "http":
             default_port = 80
         elif scm == "https":
             default_port = 443
         else:
-            self.send_error(HTTPStatus.BAD_REQUEST, "bad scheme %s" % scm)
-            return
-
-        if fragment or not netloc:
-            self.send_error(HTTPStatus.BAD_REQUEST, "bad url %s" % self.path)
+            self.send_error(400, "bad scheme %s" % scm)
             return
 
         try:
             address = split_host_port(netloc, default_port)
         except ValueError:
-            self.send_error(HTTPStatus.BAD_REQUEST, "bad url %s" % self.path)
+            self.send_error(400, "bad url %s" % self.path)
             return
 
         try:
@@ -163,38 +234,28 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
             )
         except Exception as e:
             self.send_error(
-                HTTPStatus.BAD_GATEWAY,
+                502,
                 "Unable to connect to host %s: %s: %s" % (address, type(e).__name__, e),
             )
             return
 
         try:
-            self.log_request()
-
+            logger.info("%s: %s %s %s", self.log_tag, self.command, self.path, self.request_version)
             _, s_writer = connection
-            headers = copy.copy(self.headers)
-            del headers["Connection"]
-            headers["Connection"] = "close"
-            del headers["Proxy-Connection"]
-            target_path = parse.urlunparse(("", "", path or "/", params, query, ""))
             parts = ["%s %s %s\r\n" % (self.command, target_path, self.request_version)]
-            parts.extend("%s: %s\r\n" % (k, v) for k, v in headers.items())
-            parts.append("\r\n")
-            s_writer.write("".join(parts).encode("utf-8"))
+            for k, v in self.headers:
+                kl = k.lower()
+                if kl in ("connection", "proxy-connection"):
+                    continue
+                parts.append("%s: %s\r\n" % (k, v))
+            parts.append("Connection: close\r\n\r\n")
+            s_writer.write("".join(parts).encode("latin-1", "replace"))
             await s_writer.drain()
 
             # Simple proxy: forward upstream response and close connection at the end.
             await self.tcp_forward(connection)
         finally:
             await safe_close_writer(connection[1])
-
-    do_GET = do_verb
-    do_HEAD = do_verb
-    do_POST = do_verb
-    do_PUT = do_verb
-    do_PATCH = do_verb
-    do_DELETE = do_verb
-    do_OPTIONS = do_verb
 
 
 if __name__ == "__main__":

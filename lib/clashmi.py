@@ -19,12 +19,21 @@ Verified directly against KaringX/clashmi source:
   the profile automatically.
 """
 
-import html
 import ipaddress
 import json
 import re
-import urllib.parse
 from typing import Sequence
+
+_URI_UNRESERVED = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+)
+
+
+def _pct_encode(value: str) -> str:
+    return "".join(
+        chr(b) if b in _URI_UNRESERVED else "%%%02X" % b
+        for b in value.encode("utf-8")
+    )
 
 PROFILE_NAME = "iPhone-SOCKS5"
 PROXY_NAME = "iPhone-SOCKS5"
@@ -78,13 +87,10 @@ def install_uri_for_url(
     overwrite: bool = False,
 ) -> str:
     """Build a `clashmi://install-config` deep link for an explicit profile URL."""
-    params = {
-        "url": url,
-        "name": _clean_name(name),
-        "overwrite": "true" if overwrite else "false",
-    }
-    return "clashmi://install-config?" + urllib.parse.urlencode(
-        params, quote_via=urllib.parse.quote
+    return "clashmi://install-config?url=%s&name=%s&overwrite=%s" % (
+        _pct_encode(url),
+        _pct_encode(_clean_name(name)),
+        "true" if overwrite else "false",
     )
 
 
@@ -267,6 +273,8 @@ def render_setup_page(
     wpad_port: int,
 ) -> str:
     """Self-contained cross-platform 1-click Clash Mi setup page served on port 8088."""
+    import html
+
     deep_link = install_uri(host, wpad_port)
     yaml_url = profile_url(host, wpad_port)
     pac = "http://%s:%d/wpad.dat" % (_format_url_host(host), wpad_port)
